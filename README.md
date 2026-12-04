@@ -6,6 +6,14 @@ A Go-based microservices backend for issuing and verifying digital credentials, 
 
 The platform implements the OpenID4VCI and OpenID4VP protocols to issue and verify credentials in SD-JWT VC, W3C Verifiable Credentials 2.0, and ISO/IEC 18013-5 mdoc formats.
 
+## About this repository
+
+`sirosfoundation/vc` is SIROS Foundation's fork of [SUNET/vc](https://github.com/SUNET/vc), and it is the staging area between the two projects. Work destined for upstream is prepared and tested here against upstream's own import paths, and upstream commits are cherry-picked here for evaluation.
+
+The SIROS product line lives in [`sirosfoundation/siros-vc`](https://github.com/sirosfoundation/siros-vc), a standalone repository with its own release line. Issues and pull requests for the SIROS line belong there; issues and pull requests for the upstream project belong on [SUNET/vc](https://github.com/SUNET/vc).
+
+Branches for upstream pull requests are cut from `SUNET/vc`'s `main`.
+
 ## Quick Start
 
 ```bash
