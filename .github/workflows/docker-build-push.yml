@@ -8,6 +8,13 @@ name: Build and Publish Docker Images
 #   - workflow_dispatch: manual build from any git ref
 #
 # Images: ghcr.io/sirosfoundation/vc/{verifier,registry,apigw,issuer}
+#
+# A manual run names the ref it actually built: with no `image_tag` given,
+# both the embedded BUILDTAG and the image tag fall back to `git_ref`. The
+# reusable workflow's standard tag policy reads the ref this workflow was
+# dispatched from rather than the one it checked out, so without that
+# fallback a run of `v1.2.3` from `main` would embed and publish `main`.
+# On a tag push both inputs are empty and the standard policy applies.
 
 on:
   push:
@@ -34,9 +41,9 @@ jobs:
       dockerfile: ./dockerfiles/worker
       build-args: |
         SERVICE_NAME=verifier
-        BUILDTAG=${{ inputs.image_tag || github.ref_name }}
+        BUILDTAG=${{ inputs.image_tag || inputs.git_ref || github.ref_name }}
       custom-ref: ${{ inputs.git_ref || '' }}
-      custom-tag: ${{ inputs.image_tag || '' }}
+      custom-tag: ${{ inputs.image_tag || inputs.git_ref || '' }}
 
   registry:
     uses: sirosfoundation/.github/.github/workflows/docker-build-push.yml@main
@@ -49,9 +56,9 @@ jobs:
       dockerfile: ./dockerfiles/worker
       build-args: |
         SERVICE_NAME=registry
-        BUILDTAG=${{ inputs.image_tag || github.ref_name }}
+        BUILDTAG=${{ inputs.image_tag || inputs.git_ref || github.ref_name }}
       custom-ref: ${{ inputs.git_ref || '' }}
-      custom-tag: ${{ inputs.image_tag || '' }}
+      custom-tag: ${{ inputs.image_tag || inputs.git_ref || '' }}
 
   apigw:
     uses: sirosfoundation/.github/.github/workflows/docker-build-push.yml@main
@@ -64,9 +71,9 @@ jobs:
       dockerfile: ./dockerfiles/worker
       build-args: |
         SERVICE_NAME=apigw
-        BUILDTAG=${{ inputs.image_tag || github.ref_name }}
+        BUILDTAG=${{ inputs.image_tag || inputs.git_ref || github.ref_name }}
       custom-ref: ${{ inputs.git_ref || '' }}
-      custom-tag: ${{ inputs.image_tag || '' }}
+      custom-tag: ${{ inputs.image_tag || inputs.git_ref || '' }}
 
   issuer:
     uses: sirosfoundation/.github/.github/workflows/docker-build-push.yml@main
@@ -79,6 +86,6 @@ jobs:
       dockerfile: ./dockerfiles/worker
       build-args: |
         SERVICE_NAME=issuer
-        BUILDTAG=${{ inputs.image_tag || github.ref_name }}
+        BUILDTAG=${{ inputs.image_tag || inputs.git_ref || github.ref_name }}
       custom-ref: ${{ inputs.git_ref || '' }}
-      custom-tag: ${{ inputs.image_tag || '' }}
+      custom-tag: ${{ inputs.image_tag || inputs.git_ref || '' }}
