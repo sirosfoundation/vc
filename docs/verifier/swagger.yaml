@@ -1,4 +1,329 @@
-components: {}
+components:
+  schemas:
+    apiv1.ClientInformationResponse:
+      properties:
+        application_type:
+          description: OpenID Connect specific
+          type: string
+        client_id:
+          type: string
+        client_id_issued_at:
+          type: integer
+        client_name:
+          type: string
+        client_secret:
+          type: string
+        client_secret_expires_at:
+          description: 0 = never expires, REQUIRED per RFC 7591
+          type: integer
+        client_uri:
+          type: string
+        code_challenge_method:
+          description: PKCE
+          type: string
+        contacts:
+          items:
+            type: string
+          type: array
+          uniqueItems: false
+        default_acr_values:
+          items:
+            type: string
+          type: array
+          uniqueItems: false
+        default_max_age:
+          type: integer
+        grant_types:
+          items:
+            type: string
+          type: array
+          uniqueItems: false
+        id_token_signed_response_alg:
+          type: string
+        initiate_login_uri:
+          type: string
+        jwks: {}
+        jwks_uri:
+          type: string
+        logo_uri:
+          type: string
+        policy_uri:
+          type: string
+        redirect_uris:
+          items:
+            type: string
+          type: array
+          uniqueItems: false
+        registration_access_token:
+          type: string
+        registration_client_uri:
+          type: string
+        request_uris:
+          items:
+            type: string
+          type: array
+          uniqueItems: false
+        require_auth_time:
+          type: boolean
+        response_types:
+          items:
+            type: string
+          type: array
+          uniqueItems: false
+        scope:
+          type: string
+        sector_identifier_uri:
+          type: string
+        software_id:
+          type: string
+        software_version:
+          type: string
+        subject_type:
+          type: string
+        token_endpoint_auth_method:
+          type: string
+        tos_uri:
+          type: string
+      type: object
+    apiv1.ClientRegistrationRequest:
+      type: object
+    apiv1.ClientRegistrationResponse:
+      properties:
+        application_type:
+          description: OpenID Connect specific
+          type: string
+        client_id:
+          type: string
+        client_id_issued_at:
+          type: integer
+        client_name:
+          type: string
+        client_secret:
+          type: string
+        client_secret_expires_at:
+          description: 0 = never expires, REQUIRED per RFC 7591
+          type: integer
+        client_uri:
+          type: string
+        code_challenge_method:
+          description: PKCE
+          type: string
+        contacts:
+          items:
+            type: string
+          type: array
+          uniqueItems: false
+        default_acr_values:
+          items:
+            type: string
+          type: array
+          uniqueItems: false
+        default_max_age:
+          type: integer
+        grant_types:
+          items:
+            type: string
+          type: array
+          uniqueItems: false
+        id_token_signed_response_alg:
+          type: string
+        initiate_login_uri:
+          type: string
+        jwks: {}
+        jwks_uri:
+          type: string
+        logo_uri:
+          type: string
+        policy_uri:
+          type: string
+        redirect_uris:
+          items:
+            type: string
+          type: array
+          uniqueItems: false
+        registration_access_token:
+          type: string
+        registration_client_uri:
+          type: string
+        request_uris:
+          items:
+            type: string
+          type: array
+          uniqueItems: false
+        require_auth_time:
+          type: boolean
+        response_types:
+          items:
+            type: string
+          type: array
+          uniqueItems: false
+        scope:
+          type: string
+        sector_identifier_uri:
+          type: string
+        software_id:
+          type: string
+        software_version:
+          type: string
+        subject_type:
+          type: string
+        token_endpoint_auth_method:
+          type: string
+        tos_uri:
+          type: string
+      type: object
+    apiv1.ConfirmCredentialDisplayRequest:
+      properties:
+        confirmed:
+          type: boolean
+      type: object
+    apiv1.ConfirmCredentialDisplayResponse:
+      properties:
+        redirect_uri:
+          type: string
+      type: object
+    apiv1.DirectPostRequest:
+      properties:
+        presentation_submission:
+          description: For standard direct_post (JSON, can be large)
+          form: presentation_submission
+          type: string
+        response:
+          description: For DC API encrypted JWT response (can be very large)
+          form: response
+          type: string
+        state:
+          description: |-
+            Not binding:"required": with response_mode=direct_post.jwt the wallet
+            posts only `response`, and state travels inside that JWE (OpenID4VP 1.0
+            8.3.1). Requiring it here rejected a conformant wallet before anything
+            could be decrypted. ProcessDirectPost requires one of state/response.
+          form: state
+          maxLength: 256
+          type: string
+        vp_token:
+          description: For standard direct_post (JWT, can be very large)
+          form: vp_token
+          type: string
+      type: object
+    apiv1.DirectPostResponse:
+      properties:
+        redirectURI:
+          type: string
+      type: object
+    apiv1.DiscoveryMetadata:
+      properties:
+        authorization_endpoint:
+          type: string
+        claims_supported:
+          items:
+            type: string
+          type: array
+          uniqueItems: false
+        code_challenge_methods_supported:
+          items:
+            type: string
+          type: array
+          uniqueItems: false
+        grant_types_supported:
+          items:
+            type: string
+          type: array
+          uniqueItems: false
+        id_token_signing_alg_values_supported:
+          items:
+            type: string
+          type: array
+          uniqueItems: false
+        issuer:
+          type: string
+        jwks_uri:
+          type: string
+        registration_endpoint:
+          description: RFC 7591
+          type: string
+        response_types_supported:
+          items:
+            type: string
+          type: array
+          uniqueItems: false
+        scopes_supported:
+          items:
+            type: string
+          type: array
+          uniqueItems: false
+        subject_types_supported:
+          items:
+            type: string
+          type: array
+          uniqueItems: false
+        token_endpoint:
+          type: string
+        token_endpoint_auth_methods_supported:
+          items:
+            type: string
+          type: array
+          uniqueItems: false
+        userinfo_endpoint:
+          type: string
+      type: object
+    apiv1.PollSessionResponse:
+      properties:
+        redirect_uri:
+          type: string
+        status:
+          type: string
+      type: object
+    apiv1.TokenRequest:
+      type: object
+    apiv1.TokenResponse:
+      properties:
+        access_token:
+          type: string
+        expires_in:
+          type: integer
+        id_token:
+          type: string
+        refresh_token:
+          type: string
+        scope:
+          type: string
+        token_type:
+          type: string
+      type: object
+    apiv1.UpdateClientRequest:
+      type: object
+    apiv1.UpdateSessionPreferenceRequest:
+      properties:
+        session_id:
+          description: |-
+            SessionID is the authorization context this call targets. Callers
+            supply it in the JSON body: the OIDC-OP flow has it from template
+            render time; the standalone verifier UI gets it from the reply of
+            /ui/interaction (also persisted in sessionStorage so it survives a
+            reload). The HTTP layer falls back to the gin cookie session only
+            when the body is empty - a legacy / storage-blocked compatibility
+            path, not the normal channel.
+          maxLength: 128
+          type: string
+        show_credential_details:
+          type: boolean
+        wallet_follows_redirect:
+          description: |-
+            WalletFollowsRedirect is optional. When non-nil it records that the
+            user is continuing in a same-device web wallet that should follow
+            redirect_uri from direct_post. Omitted on credential-display saves
+            so those POSTs do not clear a previously set flag.
+          type: boolean
+      type: object
+    apiv1.UpdateSessionPreferenceResponse:
+      properties:
+        success:
+          type: boolean
+      type: object
+    apiv1.UserInfoResponse:
+      additionalProperties: {}
+      type: object
 externalDocs:
   description: ""
   url: ""
@@ -6,4 +331,353 @@ info:
   title: ""
   version: ""
 openapi: 3.1.0
-paths: {}
+paths:
+  /.well-known/oauth-authorization-server:
+    get:
+      description: Returns OAuth authorization server metadata.
+      responses:
+        "200":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/apiv1.DiscoveryMetadata'
+          description: OK
+      summary: OAuth authorization server metadata
+      tags:
+      - oidc
+  /.well-known/openid-configuration:
+    get:
+      description: Returns OpenID Connect discovery metadata for relying parties.
+      responses:
+        "200":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/apiv1.DiscoveryMetadata'
+          description: OK
+      summary: OpenID Provider metadata
+      tags:
+      - oidc
+  /authorize:
+    get:
+      description: Starts OIDC authorization flow.
+      responses:
+        "200":
+          content:
+            text/html:
+              schema:
+                type: string
+          description: Authorization page
+      summary: Authorize
+      tags:
+      - oidc
+  /jwks:
+    get:
+      description: Returns the JSON Web Key Set used by verifier tokens.
+      responses:
+        "200":
+          content:
+            application/json:
+              schema:
+                additionalProperties: {}
+                type: object
+          description: OK
+      summary: JWKS
+      tags:
+      - oidc
+  /poll/{session_id}:
+    get:
+      description: Polls the current status of a verification session.
+      parameters:
+      - description: Session ID
+        in: path
+        name: session_id
+        required: true
+        schema:
+          type: string
+      responses:
+        "200":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/apiv1.PollSessionResponse'
+          description: OK
+      summary: Poll session status
+      tags:
+      - session
+  /qr/{session_id}:
+    get:
+      description: Returns QR code image for verification session.
+      parameters:
+      - description: Session ID
+        in: path
+        name: session_id
+        required: true
+        schema:
+          type: string
+      responses:
+        "200":
+          content:
+            image/png:
+              schema:
+                type: string
+          description: PNG image
+      summary: QR code
+      tags:
+      - session
+  /register:
+    post:
+      description: Registers a new OAuth/OIDC client.
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/apiv1.ClientRegistrationRequest'
+              description: Client registration metadata
+              summary: request
+        description: Client registration metadata
+        required: true
+      responses:
+        "201":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/apiv1.ClientRegistrationResponse'
+          description: Created
+      summary: Register client
+      tags:
+      - client-registration
+  /register/{client_id}:
+    delete:
+      description: Deletes a registered client.
+      parameters:
+      - description: Client ID
+        in: path
+        name: client_id
+        required: true
+        schema:
+          type: string
+      responses:
+        "204":
+          description: No Content
+      summary: Delete client configuration
+      tags:
+      - client-registration
+    get:
+      description: Returns registered client metadata.
+      parameters:
+      - description: Client ID
+        in: path
+        name: client_id
+        required: true
+        schema:
+          type: string
+      responses:
+        "200":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/apiv1.ClientInformationResponse'
+          description: OK
+      summary: Get client configuration
+      tags:
+      - client-registration
+    put:
+      description: Updates registered client metadata.
+      parameters:
+      - description: Client ID
+        in: path
+        name: client_id
+        required: true
+        schema:
+          type: string
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/apiv1.UpdateClientRequest'
+              description: Updated client metadata
+              summary: request
+        description: Updated client metadata
+        required: true
+      responses:
+        "200":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/apiv1.ClientRegistrationResponse'
+          description: OK
+      summary: Update client configuration
+      tags:
+      - client-registration
+  /token:
+    post:
+      description: Exchanges authorization code for tokens.
+      requestBody:
+        content:
+          application/x-www-form-urlencoded:
+            schema:
+              properties:
+                request:
+                  $ref: '#/components/schemas/apiv1.TokenRequest'
+              required:
+              - request
+              type: object
+        description: Token request
+        required: true
+      responses:
+        "200":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/apiv1.TokenResponse'
+          description: OK
+      summary: Token
+      tags:
+      - oidc
+  /userinfo:
+    get:
+      description: Returns claims for a valid access token.
+      parameters:
+      - description: '****** token'
+        in: header
+        name: Authorization
+        required: true
+        schema:
+          type: string
+      responses:
+        "200":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/apiv1.UserInfoResponse'
+          description: OK
+      summary: UserInfo
+      tags:
+      - oidc
+  /verification/confirm/{session_id}:
+    post:
+      description: Confirms displayed credential and continues flow.
+      parameters:
+      - description: Session ID
+        in: path
+        name: session_id
+        required: true
+        schema:
+          type: string
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/apiv1.ConfirmCredentialDisplayRequest'
+              description: Confirmation payload
+              summary: request
+        description: Confirmation payload
+        required: true
+      responses:
+        "200":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/apiv1.ConfirmCredentialDisplayResponse'
+          description: OK
+      summary: Confirm credential display
+      tags:
+      - session
+  /verification/display/{session_id}:
+    get:
+      description: Returns credential display page for review.
+      parameters:
+      - description: Session ID
+        in: path
+        name: session_id
+        required: true
+        schema:
+          type: string
+      responses:
+        "200":
+          content:
+            text/html:
+              schema:
+                type: string
+          description: HTML page
+      summary: Credential display
+      tags:
+      - session
+  /verification/oidc-callback:
+    get:
+      description: Processes callback and redirects back to RP.
+      responses:
+        "302":
+          content:
+            application/json:
+              schema:
+                type: string
+          description: Redirect
+      summary: OpenID4VP callback
+      tags:
+      - openid4vp
+  /verification/oidc-direct_post:
+    post:
+      description: Receives verifiable presentation from wallet.
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/apiv1.DirectPostRequest'
+              description: Wallet response
+              summary: request
+        description: Wallet response
+        required: true
+      responses:
+        "200":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/apiv1.DirectPostResponse'
+          description: OK
+      summary: OpenID4VP direct_post
+      tags:
+      - openid4vp
+  /verification/request-object/{session_id}:
+    get:
+      description: Returns the signed request object for a verification session.
+      parameters:
+      - description: Session ID
+        in: path
+        name: session_id
+        required: true
+        schema:
+          type: string
+      responses:
+        "200":
+          content:
+            application/oauth-authz-req+jwt:
+              schema:
+                type: string
+          description: OK
+      summary: Get OpenID4VP request object
+      tags:
+      - openid4vp
+  /verification/session-preference:
+    post:
+      description: Updates UI/session display preferences.
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/apiv1.UpdateSessionPreferenceRequest'
+              description: Session preferences
+              summary: request
+        description: Session preferences
+        required: true
+      responses:
+        "200":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/apiv1.UpdateSessionPreferenceResponse'
+          description: OK
+      summary: Update session preference
+      tags:
+      - session
