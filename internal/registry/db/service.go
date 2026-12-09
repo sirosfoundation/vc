@@ -2,6 +2,7 @@ package db
 
 import (
 	"context"
+	"errors"
 	"time"
 
 	"github.com/SUNET/vc/pkg/logger"
@@ -11,8 +12,6 @@ import (
 	"go.mongodb.org/mongo-driver/v2/mongo"
 )
 
-var databaseName = "vc_registry"
-
 // Service is the database service
 type Service struct {
 	MongoClient *mongo.Client
@@ -20,10 +19,10 @@ type Service struct {
 	log         *logger.Log
 	cfg         *model.Cfg
 
-	// Token Status List collections (MongoDB)
-	TokenStatusListColl     *TokenStatusListColl
-	TokenStatusListMetadata *TokenStatusListMetadataColl
-	CredentialSubjects      *CredentialSubjectsColl
+	// Token Status List collections
+	TokenStatusListColl     TokenStatusListStore
+	TokenStatusListMetadata TokenStatusListMetadataStore
+	CredentialSubjects      CredentialSubjectsStore
 }
 
 // New creates a new database service
@@ -98,4 +97,18 @@ func (s *Service) Close(ctx context.Context) error {
 
 	ctx.Done()
 	return nil
+}
+
+// HealthProbe implements the status.Prober contract: returns nil when MongoDB
+// is reachable, otherwise the underlying error.
+func (s *Service) HealthProbe(ctx context.Context) error {
+	if s.MongoClient == nil {
+		return errors.New("mongo client not connected")
+	}
+	if _, ok := ctx.Deadline(); !ok {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, 2*time.Second)
+		defer cancel()
+	}
+	return s.MongoClient.Ping(ctx, nil)
 }

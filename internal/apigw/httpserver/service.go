@@ -15,20 +15,20 @@ import (
 	"github.com/SUNET/vc/internal/apigw/cache"
 	datasources "github.com/SUNET/vc/internal/apigw/data_sources"
 	"github.com/SUNET/vc/internal/apigw/staticembed"
+	"github.com/SUNET/vc/internal/webvendor"
 	"github.com/SUNET/vc/pkg/httphelpers"
 	"github.com/SUNET/vc/pkg/logger"
 	"github.com/SUNET/vc/pkg/model"
+	"github.com/SUNET/vc/pkg/openid4vci"
 	"github.com/SUNET/vc/pkg/trace"
 
 	"github.com/gin-contrib/sessions"
 
-	// Swagger
-	_ "github.com/SUNET/vc/docs/apigw"
+	apigwdocs "github.com/SUNET/vc/docs/apigw"
+	"github.com/SUNET/vc/pkg/swaggerui"
 
 	"github.com/gin-contrib/cors"
 	"github.com/gin-gonic/gin"
-	swaggerFiles "github.com/swaggo/files"
-	ginSwagger "github.com/swaggo/gin-swagger"
 )
 
 // Service is the service object for httpserver
@@ -49,10 +49,16 @@ type Service struct {
 	dataSources     *datasources.Service
 	cacheService    *cache.Service
 	spocpEngine     *httphelpers.SafeEngine
+	metricsHandler  http.Handler
+
+	// credentialEncryption decrypts Credential Requests and encrypts
+	// Credential Responses. nil when no encryption key is configured, which
+	// every method on it tolerates.
+	credentialEncryption *openid4vci.CredentialEncryption
 }
 
 // New creates a new httpserver service
-func New(ctx context.Context, cfg *model.Cfg, apiv1 *apiv1.Client, tracer *trace.Tracer, eventPublisher apiv1.EventPublisher, authProviders *authproviders.Service, dataSources *datasources.Service, cacheService *cache.Service, log *logger.Log) (*Service, error) {
+func New(ctx context.Context, cfg *model.Cfg, apiv1 *apiv1.Client, tracer *trace.Tracer, eventPublisher apiv1.EventPublisher, authProviders *authproviders.Service, dataSources *datasources.Service, cacheService *cache.Service, metricsHandler http.Handler, log *logger.Log) (*Service, error) {
 	// Register []string with gob so gin-contrib/sessions can serialize session values of that type
 	gob.Register([]string{})
 
@@ -66,6 +72,7 @@ func New(ctx context.Context, cfg *model.Cfg, apiv1 *apiv1.Client, tracer *trace
 		eventPublisher: eventPublisher,
 		authProviders:  authProviders,
 		dataSources:    dataSources,
+		metricsHandler: metricsHandler,
 		sessionsName:   "oauth_user_session",
 		sessionsOptions: sessions.Options{
 			Path:     "/",
@@ -90,6 +97,13 @@ func New(ctx context.Context, cfg *model.Cfg, apiv1 *apiv1.Client, tracer *trace
 	s.httpHelpers, err = httphelpers.New(ctx, s.tracer, s.cfg, s.log)
 	if err != nil {
 		return nil, err
+	}
+
+	// Same loader the issuer metadata is generated from, so what this
+	// endpoint accepts and what the metadata advertises come from one place.
+	s.credentialEncryption, err = s.cfg.APIGW.IssuerMetadata.CredentialEncryption.Load()
+	if err != nil {
+		return nil, fmt.Errorf("credential encryption: %w", err)
 	}
 
 	// Configure CORS at the engine level (before route registration) so that
@@ -139,17 +153,29 @@ func New(ctx context.Context, cfg *model.Cfg, apiv1 *apiv1.Client, tracer *trace
 	//   s.gin.Static("/static", "./staticembed")
 	//   s.gin.LoadHTMLGlob("./staticembed/*.html")
 
-	// Set Cache-Control on static assets. These are embedded at build time and
-	// only change on redeployment, so a 24-hour cache avoids re-downloading
-	// ~1 MB of CSS/JS on every page load.
-	s.gin.Use(func(c *gin.Context) {
-		if strings.HasPrefix(c.Request.URL.Path, "/static/") {
-			c.Header("Cache-Control", "public, max-age=86400")
-		}
-		c.Next()
-	})
+	// Tag static assets with their content hash and make the browser
+	// revalidate.
+	//
+	// These are embedded at build time and only change on redeployment -
+	// which is exactly the case the previous 24-hour freshness lifetime
+	// could not handle. embed.FS reports a zero modification time, so the
+	// file server emits no Last-Modified, and with no ETag either there was
+	// no validator at all: after a deploy a browser that had loaded the page
+	// in the previous day went on running the old JavaScript against the new
+	// server-rendered HTML, and never asked. See webvendor.StaticETags.
+	//
+	// `no-cache` keeps the stored copy and requires a conditional request
+	// before reusing it, so the bandwidth is still saved - an unchanged file
+	// costs one 304 with no body - while a deploy takes effect on the next
+	// page load.
+	assets := webvendor.Overlay(staticembed.FS)
+	etags, err := webvendor.StaticETags(assets)
+	if err != nil {
+		return nil, err
+	}
+	s.gin.Use(staticCacheHeaders("/static/", etags))
 
-	s.gin.StaticFS("/static", http.FS(staticembed.FS))
+	s.gin.StaticFS("/static", http.FS(assets))
 
 	tmpl := template.New("").Funcs(template.FuncMap{
 		"json": func(v any) (any, error) {
@@ -168,7 +194,7 @@ func New(ctx context.Context, cfg *model.Cfg, apiv1 *apiv1.Client, tracer *trace
 		return nil, fmt.Errorf("spocp engine: %w", err)
 	}
 
-	apiAuthMiddleware, err := s.httpHelpers.Middleware.APIAuth(ctx, "apigw", s.cfg.APIGW.APIServer.APIAuth, cacheService.JWKS)
+	apiAuthMiddleware, err := s.httpHelpers.Middleware.APIAuth(ctx, spocpService, s.cfg.APIGW.APIServer.APIAuth, cacheService.JWKS)
 	if err != nil {
 		return nil, fmt.Errorf("api_auth middleware: %w", err)
 	}
@@ -176,12 +202,36 @@ func New(ctx context.Context, cfg *model.Cfg, apiv1 *apiv1.Client, tracer *trace
 	s.httpHelpers.Server.RegEndpoint(ctx, rgRoot, http.MethodGet, "/", http.StatusOK, s.endpointIndex)
 
 	s.httpHelpers.Server.RegEndpoint(ctx, rgRoot, http.MethodGet, "offers", http.StatusOK, s.endpointUICredentialOffers)
-	s.httpHelpers.Server.RegEndpoint(ctx, rgRoot, http.MethodGet, "offers/:scope/:wallet_id", http.StatusOK, s.endpointUICreateCredentialOffer)
+
+	// Creating an offer persists a by-reference credential-offer document, and
+	// this route sits on the unauthenticated root group (it is the operator
+	// UI's own endpoint). The document id is content-addressed, so repeat
+	// requests reuse one document rather than accumulate - see
+	// credentialOfferUIUUID - and this limit caps the request rate on top of
+	// that, the same way the credential endpoints below are capped.
+	offerRPM := 20
+	if s.cfg.APIGW.RateLimit != nil && s.cfg.APIGW.RateLimit.CredentialOfferRequestsPerMinute > 0 {
+		offerRPM = s.cfg.APIGW.RateLimit.CredentialOfferRequestsPerMinute
+	}
+	offerRL := httphelpers.NewRateLimiter(s.cacheService.RateLimit, offerRPM)
+	rgOffers := rgRoot.Group("")
+	rgOffers.Use(offerRL.Middleware())
+	s.httpHelpers.Server.RegEndpoint(ctx, rgOffers, http.MethodGet, "offers/:scope", http.StatusOK, s.endpointUICreateCredentialOffer)
 
 	s.httpHelpers.Server.RegEndpoint(ctx, rgRoot, http.MethodPost, "nonce", http.StatusOK, s.endpointVCINonce)
-	s.httpHelpers.Server.RegEndpoint(ctx, rgRoot, http.MethodPost, "credential", http.StatusOK, s.endpointVCICredential)
+
+	// Credential endpoints with rate limiting
+	credRPM := 30
+	if s.cfg.APIGW.RateLimit != nil && s.cfg.APIGW.RateLimit.CredentialRequestsPerMinute > 0 {
+		credRPM = s.cfg.APIGW.RateLimit.CredentialRequestsPerMinute
+	}
+	credRL := httphelpers.NewRateLimiter(s.cacheService.RateLimit, credRPM)
+	rgCredential := rgRoot.Group("")
+	rgCredential.Use(credRL.Middleware())
+	s.httpHelpers.Server.RegEndpoint(ctx, rgCredential, http.MethodPost, "credential", http.StatusOK, s.endpointVCICredential)
+	s.httpHelpers.Server.RegEndpoint(ctx, rgCredential, http.MethodPost, "deferred_credential", http.StatusOK, s.endpointVCIDeferredCredential)
+
 	s.httpHelpers.Server.RegEndpoint(ctx, rgRoot, http.MethodGet, "credential-offer/:credential_offer_uuid", http.StatusOK, s.endpointVCICredentialOfferURI)
-	s.httpHelpers.Server.RegEndpoint(ctx, rgRoot, http.MethodPost, "deferred_credential", http.StatusOK, s.endpointVCIDeferredCredential)
 	s.httpHelpers.Server.RegEndpoint(ctx, rgRoot, http.MethodPost, "notification", http.StatusNoContent, s.endpointVCINotification)
 	// Register both with and without trailing slash so that wallets using either
 	// form get a direct 200 response instead of a 301 redirect.
@@ -192,8 +242,10 @@ func New(ctx context.Context, cfg *model.Cfg, apiv1 *apiv1.Client, tracer *trace
 	s.httpHelpers.Server.RegEndpoint(ctx, rgRoot, http.MethodGet, ".well-known/openid-credential-issuer/", http.StatusOK, s.endpointVCIMetadata)
 
 	s.httpHelpers.Server.RegEndpoint(ctx, rgRoot, http.MethodGet, ".well-known/oauth-authorization-server", http.StatusOK, s.endpointOAuthMetadata)
+	s.httpHelpers.Server.RegEndpoint(ctx, rgRoot, http.MethodGet, ".well-known/openid-federation", http.StatusOK, s.endpointOpenIDFederationEntityConfig)
 	s.httpHelpers.Server.RegEndpoint(ctx, rgRoot, http.MethodGet, ".well-known/jwt-vc-issuer", http.StatusOK, s.endpointSDJWTVCIssuerMetadata)
 	s.httpHelpers.Server.RegEndpoint(ctx, rgRoot, http.MethodGet, "jwks", http.StatusOK, s.endpointJWKS)
+	s.httpHelpers.Server.RegEndpoint(ctx, rgRoot, http.MethodGet, "iacas", http.StatusOK, s.endpointIACAs)
 	s.httpHelpers.Server.RegEndpoint(ctx, rgRoot, http.MethodGet, "type-metadata/:scope", http.StatusOK, s.endpointTypeMetadata)
 	rgOAuthSession := rgRoot.Group("")
 	rgOAuthSession.Use(s.httpHelpers.Middleware.UserSession(s.sessionsName, s.sessionsAuthKey, s.sessionsEncKey, s.sessionsOptions))
@@ -202,7 +254,37 @@ func New(ctx context.Context, cfg *model.Cfg, apiv1 *apiv1.Client, tracer *trace
 	s.httpHelpers.Server.RegEndpoint(ctx, rgOAuthSession, http.MethodGet, "authorization/consent", http.StatusNotModified, s.endpointOAuthAuthorizationConsent)
 	s.httpHelpers.Server.RegEndpoint(ctx, rgOAuthSession, http.MethodGet, "authorization/consent/callback", http.StatusNotModified, s.endpointOAuthAuthorizationConsentCallback)
 	s.httpHelpers.Server.RegEndpoint(ctx, rgOAuthSession, http.MethodGet, "authorization/consent/svg-template", http.StatusOK, s.endpointOAuthAuthorizationConsentSvgTemplate)
-	s.httpHelpers.Server.RegEndpoint(ctx, rgOAuthSession, http.MethodPost, "token", http.StatusOK, s.endpointOAuthToken)
+
+	// The Authorization Challenge Endpoint gets its own limit rather than
+	// sharing the session group above.
+	//
+	// Every accepted initial request persists an authorization context and
+	// an ephemeral P-256 key for the auth_session lifetime, and the request
+	// that does it carries nothing an attacker cannot mint: a public
+	// client's own parameters, replayed, with a fresh DPoP proof each time.
+	// So request volume is directly cache and database growth, and without
+	// a bound here the only thing limiting it is how fast a caller can
+	// send.
+	challengeRPM := 20
+	if s.cfg.APIGW.RateLimit != nil && s.cfg.APIGW.RateLimit.AuthorizationChallengeRequestsPerMinute > 0 {
+		challengeRPM = s.cfg.APIGW.RateLimit.AuthorizationChallengeRequestsPerMinute
+	}
+	challengeRL := httphelpers.NewRateLimiter(s.cacheService.RateLimit, challengeRPM)
+	// No UserSession: the endpoint is wallet-to-server and DPoP-bound, not cookie-bound.
+	rgChallenge := rgRoot.Group("")
+	rgChallenge.Use(challengeRL.Middleware())
+	s.httpHelpers.Server.RegEndpoint(ctx, rgChallenge, http.MethodPost, strings.TrimPrefix(model.AuthorizationChallengePath, "/"), http.StatusOK, s.endpointOAuthAuthorizationChallenge)
+
+	// Token endpoint with rate limiting (most restrictive — sensitive operation)
+	tokenRPM := 20
+	if s.cfg.APIGW.RateLimit != nil && s.cfg.APIGW.RateLimit.TokenRequestsPerMinute > 0 {
+		tokenRPM = s.cfg.APIGW.RateLimit.TokenRequestsPerMinute
+	}
+	tokenRL := httphelpers.NewRateLimiter(s.cacheService.RateLimit, tokenRPM)
+	rgTokenSession := rgRoot.Group("")
+	rgTokenSession.Use(s.httpHelpers.Middleware.UserSession(s.sessionsName, s.sessionsAuthKey, s.sessionsEncKey, s.sessionsOptions))
+	rgTokenSession.Use(tokenRL.Middleware())
+	s.httpHelpers.Server.RegEndpoint(ctx, rgTokenSession, http.MethodPost, "token", http.StatusOK, s.endpointOAuthToken)
 
 	// SAML endpoints
 	rgSAML := rgRoot.Group("/samlsp")
@@ -217,10 +299,21 @@ func New(ctx context.Context, cfg *model.Cfg, apiv1 *apiv1.Client, tracer *trace
 
 	s.httpHelpers.Server.RegEndpoint(ctx, rgRoot, http.MethodGet, "health", 200, s.endpointHealth)
 
+	if s.cfg.APIGW.Dashboard.Enable {
+		s.httpHelpers.Server.RegEndpoint(ctx, rgRoot, http.MethodGet, "dashboard", http.StatusOK, s.endpointDashboard)
+		s.httpHelpers.Server.RegEndpoint(ctx, rgRoot, http.MethodGet, "dashboard/proxy", http.StatusOK, s.endpointDashboardProxy)
+	}
+
+	// Prometheus metrics scrape endpoint
+	if s.metricsHandler != nil {
+		rgRoot.GET("metrics", gin.WrapH(s.metricsHandler))
+	}
+
 	// Admin UI routes (login/logout only — CRUD goes through the real API)
 	if s.cfg.APIGW.AdminUIEnable {
 		rgAdminUI := rgRoot.Group("/ui")
 		rgAdminUI.Use(s.httpHelpers.Middleware.UserSession("admin_session", s.sessionsAuthKey, s.sessionsEncKey, s.sessionsOptions))
+		rgAdminUI.Use(s.httpHelpers.Middleware.AdminCSP())
 		s.httpHelpers.Server.RegEndpoint(ctx, rgAdminUI, http.MethodGet, "", http.StatusOK, s.endpointAdminUI)
 		s.httpHelpers.Server.RegEndpoint(ctx, rgAdminUI, http.MethodGet, "/login", http.StatusFound, s.endpointAdminLogin)
 		s.httpHelpers.Server.RegEndpoint(ctx, rgAdminUI, http.MethodGet, "/callback", http.StatusFound, s.endpointAdminCallback)
@@ -229,7 +322,7 @@ func New(ctx context.Context, cfg *model.Cfg, apiv1 *apiv1.Client, tracer *trace
 	}
 
 	rgDocs := rgRoot.Group("/swagger")
-	rgDocs.GET("/*any", ginSwagger.WrapHandler(swaggerFiles.Handler))
+	rgDocs.GET("/*any", swaggerui.Handler(apigwdocs.Spec))
 
 	rgAPIv1 := rgRoot.Group("api/v1")
 
@@ -239,7 +332,7 @@ func New(ctx context.Context, cfg *model.Cfg, apiv1 *apiv1.Client, tracer *trace
 	rgAPIv1.Use(s.httpHelpers.Middleware.CSRFProtection(adminSessionKey))
 	// Unified auth: session users go through the same SPOCP method+path+subject
 	// check as API clients. Both paths use the shared SPOCP engine.
-	rgAPIv1.Use(s.httpHelpers.Middleware.SessionOrAPIAuth(adminSessionKey, apiAuthMiddleware, s.spocpEngine, "apigw"))
+	rgAPIv1.Use(s.httpHelpers.Middleware.SessionOrAPIAuth(adminSessionKey, apiAuthMiddleware, s.spocpEngine, spocpService))
 
 	// Identity mapping endpoints
 	rgIdentity := rgAPIv1.Group("/identity")
@@ -250,8 +343,21 @@ func New(ctx context.Context, cfg *model.Cfg, apiv1 *apiv1.Client, tracer *trace
 	s.httpHelpers.Server.RegEndpoint(ctx, rgIdentity, http.MethodGet, "/mapping/search", http.StatusOK, s.endpointIdentityMappingSearch)
 	s.httpHelpers.Server.RegEndpoint(ctx, rgIdentity, http.MethodPost, "/mapping/bulk", http.StatusOK, s.endpointIdentityMappingBulkCreate)
 
+	// Issuer-initiated Interactive Authorization: a caller that has
+	// already authenticated the user prepares an issuance and says who
+	// may complete it.
+	s.httpHelpers.Server.RegEndpoint(ctx, rgAPIv1, http.MethodPost, "/issuance/prepare", http.StatusOK, s.endpointPrepareIssuance)
+	s.httpHelpers.Server.RegEndpoint(ctx, rgAPIv1, http.MethodGet, "/issuance/status", http.StatusOK, s.endpointIssuanceStatus)
+
 	// Datastore endpoints
 	rgDatastore := rgAPIv1.Group("/datastore")
+	// Rate limiting for datastore endpoints
+	datastoreRPM := 60
+	if s.cfg.APIGW.RateLimit != nil && s.cfg.APIGW.RateLimit.DatastoreRequestsPerMinute > 0 {
+		datastoreRPM = s.cfg.APIGW.RateLimit.DatastoreRequestsPerMinute
+	}
+	datastoreRL := httphelpers.NewRateLimiter(s.cacheService.RateLimit, datastoreRPM)
+	rgDatastore.Use(datastoreRL.Middleware())
 	s.httpHelpers.Server.RegEndpoint(ctx, rgDatastore, http.MethodPost, "", http.StatusOK, s.endpointDatastoreUpload)
 	s.httpHelpers.Server.RegEndpoint(ctx, rgDatastore, http.MethodGet, "", http.StatusOK, s.endpointDatastoreGet)
 	s.httpHelpers.Server.RegEndpoint(ctx, rgDatastore, http.MethodDelete, "", http.StatusNoContent, s.endpointDatastoreDelete)
@@ -262,6 +368,7 @@ func New(ctx context.Context, cfg *model.Cfg, apiv1 *apiv1.Client, tracer *trace
 	s.httpHelpers.Server.RegEndpoint(ctx, rgDatastore, http.MethodDelete, "/identity", http.StatusNoContent, s.endpointDatastoreDeleteIdentity)
 	s.httpHelpers.Server.RegEndpoint(ctx, rgDatastore, http.MethodGet, "/search", http.StatusOK, s.endpointDatastoreSearch)
 	s.httpHelpers.Server.RegEndpoint(ctx, rgDatastore, http.MethodPost, "/bulk", http.StatusOK, s.endpointDatastoreBulkUpload)
+	s.httpHelpers.Server.RegEndpoint(ctx, rgDatastore, http.MethodPost, "/preauth_offer", http.StatusOK, s.endpointDatastorePreAuthOffer)
 
 	s.httpHelpers.Server.RegEndpoint(ctx, rgOAuthSession, http.MethodGet, "/user/lookup", http.StatusOK, s.endpointUserLookup)
 	s.httpHelpers.Server.RegEndpoint(ctx, rgOAuthSession, http.MethodPost, "/user/cancel", http.StatusSeeOther, s.endpointUserCancel)
@@ -290,4 +397,28 @@ func New(ctx context.Context, cfg *model.Cfg, apiv1 *apiv1.Client, tracer *trace
 func (s *Service) Close(ctx context.Context) error {
 	s.log.Info("Stopped")
 	return nil
+}
+
+// staticCacheHeaders tags a response under prefix with the ETag of the file
+// it is about to serve, and asks the browser to revalidate rather than
+// assume.
+//
+// Set BEFORE the file server runs, which is what makes the conditional
+// request work: net/http's serveContent reads the ETag back off the
+// response header when it evaluates If-None-Match, so a handler that has
+// already set one gets 304 handling for free and does not have to
+// implement it.
+//
+// A path with no entry is left alone rather than given a fabricated
+// validator - there is no such file, and the file server will say so.
+func staticCacheHeaders(prefix string, etags map[string]string) gin.HandlerFunc {
+	return func(c *gin.Context) {
+		if p := c.Request.URL.Path; strings.HasPrefix(p, prefix) {
+			if etag, ok := etags[strings.TrimPrefix(p, strings.TrimSuffix(prefix, "/"))]; ok {
+				c.Header("ETag", etag)
+				c.Header("Cache-Control", "public, no-cache")
+			}
+		}
+		c.Next()
+	}
 }

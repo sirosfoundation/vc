@@ -25,7 +25,17 @@ func (nopLogger) Error(_ error, _ string, _ ...any) {}
 type Cache[V any] interface {
 	// Get retrieves a value by key. Returns the value and true if found,
 	// or the zero value and false if not found or expired.
+	//
+	// Backend errors are logged and reported as misses. Call GetErr when
+	// the caller must distinguish a true miss from an operational failure
+	// (for example, to avoid returning a client-facing 404 on a transient
+	// Mongo outage).
 	Get(ctx context.Context, key string) (V, bool)
+
+	// GetErr retrieves a value by key and distinguishes "not found" from
+	// "backend error". Returns ErrNoDocuments on a true miss and any
+	// other error unchanged on operational failures.
+	GetErr(ctx context.Context, key string) (V, error)
 
 	// Set stores a value with the default TTL configured at creation time.
 	Set(ctx context.Context, key string, value V)
@@ -44,6 +54,14 @@ type Cache[V any] interface {
 
 	// SetWithTTL stores a value with a custom TTL, overriding the default.
 	SetWithTTL(ctx context.Context, key string, value V, ttl time.Duration)
+
+	// Update atomically read-modify-writes the value under key, across
+	// replicas where the backend is shared. fn receives the current value and
+	// returns the replacement, the lifetime the replacement gets from now
+	// (<= 0 keeps the remaining lifetime) and whether to write at all.
+	// Returns whether a write happened, and ErrNoDocuments when key is absent.
+	// fn may run more than once and must not have side effects.
+	Update(ctx context.Context, key string, fn func(current V) (next V, ttl time.Duration, write bool)) (bool, error)
 
 	// Delete removes a value by key.
 	Delete(ctx context.Context, key string)

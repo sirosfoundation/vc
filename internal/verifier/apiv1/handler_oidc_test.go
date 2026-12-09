@@ -5,6 +5,8 @@ import (
 	"crypto/elliptic"
 	"crypto/rand"
 	"crypto/rsa"
+	"net/http"
+	"net/http/httptest"
 	"net/url"
 	"strings"
 	"testing"
@@ -14,11 +16,16 @@ import (
 	"github.com/SUNET/vc/internal/verifier/db"
 	"github.com/SUNET/vc/pkg/cache"
 	"github.com/SUNET/vc/pkg/crypto"
+	"github.com/SUNET/vc/pkg/httphelpers"
 	"github.com/SUNET/vc/pkg/jose"
+	"github.com/SUNET/vc/pkg/logger"
 	"github.com/SUNET/vc/pkg/model"
 	"github.com/SUNET/vc/pkg/oauth2"
 	"github.com/SUNET/vc/pkg/openid4vp"
+	"github.com/SUNET/vc/pkg/trace"
 
+	"github.com/gin-gonic/gin"
+	"github.com/gin-gonic/gin/binding"
 	"github.com/golang-jwt/jwt/v5"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -133,7 +140,6 @@ func TestAuthorizeResponse_Fields(t *testing.T) {
 		DeepLinkURL:      "openid://authorize?...",
 		PollURL:          "https://verifier.example.com/session/session-123",
 		PreferredFormats: []string{"vc+sd-jwt"},
-		UseJAR:           true,
 		ResponseMode:     "direct_post",
 		Title:            "Verify your credential",
 		Subtitle:         "Scan the QR code with your wallet",
@@ -146,7 +152,6 @@ func TestAuthorizeResponse_Fields(t *testing.T) {
 	assert.Equal(t, "session-123", resp.SessionID)
 	assert.Equal(t, "openid://...", resp.QRCodeData)
 	assert.Contains(t, resp.PreferredFormats, "vc+sd-jwt")
-	assert.True(t, resp.UseJAR)
 	assert.Equal(t, "direct_post", resp.ResponseMode)
 }
 
@@ -365,7 +370,7 @@ func TestStandardClaims(t *testing.T) {
 // Note: Full Authorize flow requires CredentialMetadata config which is complex to mock
 func TestAuthorize_ClientValidation(t *testing.T) {
 	ctx := t.Context()
-	client, mockDB := CreateTestClientWithMock(nil)
+	client, mockDB := CreateTestClientWithMock(t, nil)
 
 	// Add a test client to the mock
 	mockDB.Clients.AddClient(&db.Client{
@@ -386,6 +391,7 @@ func TestAuthorize_ClientValidation(t *testing.T) {
 		}
 		_, err := client.Authorize(ctx, req)
 		assert.ErrorIs(t, err, ErrInvalidClient)
+		assert.ErrorIs(t, err, ErrUntrustedRedirect)
 	})
 
 	// Test invalid redirect URI
@@ -398,6 +404,7 @@ func TestAuthorize_ClientValidation(t *testing.T) {
 		}
 		_, err := client.Authorize(ctx, req)
 		assert.ErrorIs(t, err, ErrInvalidRequest)
+		assert.ErrorIs(t, err, ErrUntrustedRedirect)
 	})
 
 	// Test unsupported response type
@@ -410,6 +417,7 @@ func TestAuthorize_ClientValidation(t *testing.T) {
 		}
 		_, err := client.Authorize(ctx, req)
 		assert.ErrorIs(t, err, ErrInvalidRequest)
+		assert.NotErrorIs(t, err, ErrUntrustedRedirect)
 	})
 
 	// Test invalid scope
@@ -422,13 +430,14 @@ func TestAuthorize_ClientValidation(t *testing.T) {
 		}
 		_, err := client.Authorize(ctx, req)
 		assert.ErrorIs(t, err, ErrInvalidScope)
+		assert.NotErrorIs(t, err, ErrUntrustedRedirect)
 	})
 }
 
 // TestAuthorize_PKCEValidation tests PKCE enforcement in the Authorize handler
 func TestAuthorize_PKCEValidation(t *testing.T) {
 	ctx := t.Context()
-	client, mockDB := CreateTestClientWithMock(nil)
+	client, mockDB := CreateTestClientWithMock(t, nil)
 
 	// Add a client that requires PKCE
 	mockDB.Clients.AddClient(&db.Client{
@@ -877,7 +886,14 @@ func TestToken_AuthorizationCodeGrant(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			client, mockDB := CreateTestClientWithMock(nil)
+			client, mockDB := CreateTestClientWithMock(t, nil)
+			// Explicitly off. This used to rely on the test harness's
+			// zero value, which read as "disabled" only because
+			// EnableUserInfo was a plain bool - production's configured
+			// default is and always was true, so the assertions below
+			// pinned a state no deployment had (SUNET/vc#753).
+			disabled := false
+			client.cfg.Verifier.Outbound.OIDCProvider.EnableUserInfo = &disabled
 			tt.setupMock(t, client.cacheService.AuthContext, mockDB.Clients)
 
 			// Set up test signing key
@@ -900,7 +916,7 @@ func TestToken_AuthorizationCodeGrant(t *testing.T) {
 				assert.Equal(t, "Bearer", resp.TokenType)
 				assert.NotEmpty(t, resp.IDToken)
 
-				// With EnableUserInfo=false (default), access/refresh tokens are not issued
+				// With enable_userinfo off, access/refresh tokens are not issued
 				assert.Empty(t, resp.AccessToken)
 				assert.Empty(t, resp.RefreshToken)
 				assert.Equal(t, 0, resp.ExpiresIn)
@@ -921,8 +937,9 @@ func TestToken_AuthorizationCodeGrant(t *testing.T) {
 func TestToken_EnableUserInfoTrue(t *testing.T) {
 	ctx := t.Context()
 
-	client, mockDB := CreateTestClientWithMock(nil)
-	client.cfg.Verifier.Outbound.OIDCProvider.EnableUserInfo = true
+	client, mockDB := CreateTestClientWithMock(t, nil)
+	enabled := true
+	client.cfg.Verifier.Outbound.OIDCProvider.EnableUserInfo = &enabled
 	client.cfg.Verifier.Outbound.OIDCProvider.AccessTokenDuration = 3600
 
 	authCtx := &cache.AuthorizationContext{
@@ -993,7 +1010,7 @@ func TestToken_EnableUserInfoTrue(t *testing.T) {
 // TestToken_RefreshTokenGrant tests the refresh token grant (currently unimplemented)
 func TestToken_RefreshTokenGrant(t *testing.T) {
 	ctx := t.Context()
-	client, _ := CreateTestClientWithMock(nil)
+	client, _ := CreateTestClientWithMock(t, nil)
 
 	req := &TokenRequest{
 		GrantType:    "refresh_token",
@@ -1041,7 +1058,7 @@ func TestGenerateIDToken(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			ctx := t.Context()
 
-			client, _ := CreateTestClientWithMock(nil)
+			client, _ := CreateTestClientWithMock(t, nil)
 			client.cfg.Verifier.Outbound.OIDCProvider.Issuer = "https://issuer.example.com"
 			client.cfg.Verifier.Outbound.OIDCProvider.IDTokenDuration = 3600
 			client.cfg.Verifier.Outbound.OIDCProvider.SubjectType = "public"
@@ -1097,7 +1114,7 @@ func TestGenerateIDToken(t *testing.T) {
 
 // TestAuthenticateOIDCClient tests client authentication
 func TestAuthenticateOIDCClient(t *testing.T) {
-	client, _ := CreateTestClientWithMock(nil)
+	client, _ := CreateTestClientWithMock(t, nil)
 
 	tests := []struct {
 		name         string
@@ -1184,6 +1201,10 @@ func TestAuthorize_FullFlow(t *testing.T) {
 				Scope:        strings.Join([]string{"openid", "profile"}, " "),
 				State:        "random-state",
 				Nonce:        "random-nonce",
+				// PKCE is required of every client now, so a request that
+				// succeeds is one that carries a challenge (SUNET/vc#757).
+				CodeChallenge:       "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM",
+				CodeChallengeMethod: "S256",
 			},
 			expectError: false,
 		},
@@ -1324,6 +1345,9 @@ func TestAuthorize_FullFlow(t *testing.T) {
 				Scope:        strings.Join([]string{"openid", "profile", "email"}, " "),
 				State:        "complex-state",
 				Nonce:        "complex-nonce",
+
+				CodeChallenge:       "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM",
+				CodeChallengeMethod: "S256",
 			},
 			expectError: false,
 		},
@@ -1331,12 +1355,11 @@ func TestAuthorize_FullFlow(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			client, mockDB := CreateTestClientWithMock(nil)
+			client, mockDB := CreateTestClientWithMock(t, nil)
 			client.cfg.Verifier.PublicURL = "https://verifier.example.com"
 			client.cfg.Verifier.Outbound.OIDCProvider.SessionDuration = 900
 			client.cfg.Verifier.DigitalCredentials.Enable = true
 			client.cfg.Verifier.DigitalCredentials.PreferredFormats = []string{"vc+sd-jwt"}
-			client.cfg.Verifier.DigitalCredentials.UseJAR = true
 			client.cfg.Verifier.DigitalCredentials.ResponseMode = "direct_post.jwt"
 			client.cfg.Verifier.AuthorizationPageCSS.Title = "Test Verifier"
 			client.cfg.Verifier.AuthorizationPageCSS.Theme = "dark"
@@ -1354,7 +1377,7 @@ func TestAuthorize_FullFlow(t *testing.T) {
 			if tt.expectError {
 				assert.Error(t, err)
 				if tt.expectedError != nil {
-					assert.Equal(t, tt.expectedError, err)
+					assert.ErrorIs(t, err, tt.expectedError)
 				}
 				assert.Nil(t, resp)
 			} else {
@@ -1372,7 +1395,6 @@ func TestAuthorize_FullFlow(t *testing.T) {
 
 				// Verify DC API configuration
 				assert.Equal(t, []string{"vc+sd-jwt"}, resp.PreferredFormats)
-				assert.True(t, resp.UseJAR)
 				assert.Equal(t, "direct_post.jwt", resp.ResponseMode)
 
 				// Verify CSS configuration
@@ -1403,7 +1425,7 @@ func TestAuthorize_FullFlow(t *testing.T) {
 func TestAuthorize_DigitalCredentialsDisabled(t *testing.T) {
 	ctx := t.Context()
 
-	client, mockDB := CreateTestClientWithMock(nil)
+	client, mockDB := CreateTestClientWithMock(t, nil)
 	client.cfg.Verifier.PublicURL = "https://verifier.example.com"
 	client.cfg.Verifier.Outbound.OIDCProvider.SessionDuration = 900
 	// Explicitly disable Digital Credentials API
@@ -1426,12 +1448,14 @@ func TestAuthorize_DigitalCredentialsDisabled(t *testing.T) {
 	mockDB.Clients.Create(ctx, dbClient) // #nosec G104
 
 	req := &AuthorizeRequest{
-		ResponseType: "code",
-		ClientID:     "dc-disabled-client",
-		RedirectURI:  "https://example.com/callback",
-		Scope:        strings.Join([]string{"openid", "profile"}, " "),
-		State:        "test-state",
-		Nonce:        "test-nonce",
+		ResponseType:        "code",
+		ClientID:            "dc-disabled-client",
+		RedirectURI:         "https://example.com/callback",
+		Scope:               strings.Join([]string{"openid", "profile"}, " "),
+		State:               "test-state",
+		Nonce:               "test-nonce",
+		CodeChallenge:       "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM",
+		CodeChallengeMethod: "S256",
 	}
 
 	resp, err := client.Authorize(ctx, req)
@@ -1441,7 +1465,6 @@ func TestAuthorize_DigitalCredentialsDisabled(t *testing.T) {
 
 	// Verify DC API configuration from struct defaults is applied
 	assert.Equal(t, resp.PreferredFormats, client.cfg.Verifier.DigitalCredentials.PreferredFormats)
-	assert.Equal(t, resp.UseJAR, client.cfg.Verifier.DigitalCredentials.UseJAR)
 	assert.Equal(t, resp.ResponseMode, client.cfg.Verifier.DigitalCredentials.ResponseMode)
 
 	// Verify default title/subtitle are applied
@@ -1453,7 +1476,7 @@ func TestAuthorize_DigitalCredentialsDisabled(t *testing.T) {
 func TestAuthorize_WalletLinks(t *testing.T) {
 	ctx := t.Context()
 
-	client, mockDB := CreateTestClientWithMock(nil)
+	client, mockDB := CreateTestClientWithMock(t, nil)
 	client.cfg.Verifier.PublicURL = "https://verifier.example.com"
 	client.cfg.Verifier.Outbound.OIDCProvider.SessionDuration = 900
 	client.cfg.Verifier.SupportedWallets = map[string]string{
@@ -1475,12 +1498,14 @@ func TestAuthorize_WalletLinks(t *testing.T) {
 	mockDB.Clients.Create(ctx, dbClient) // #nosec G104
 
 	req := &AuthorizeRequest{
-		ResponseType: "code",
-		ClientID:     "wallet-links-client",
-		RedirectURI:  "https://example.com/callback",
-		Scope:        "openid profile",
-		State:        "test-state",
-		Nonce:        "test-nonce",
+		ResponseType:        "code",
+		ClientID:            "wallet-links-client",
+		RedirectURI:         "https://example.com/callback",
+		Scope:               "openid profile",
+		State:               "test-state",
+		Nonce:               "test-nonce",
+		CodeChallenge:       "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM",
+		CodeChallengeMethod: "S256",
 	}
 
 	resp, err := client.Authorize(ctx, req)
@@ -1517,13 +1542,16 @@ func TestAuthorize_WalletLinks(t *testing.T) {
 	}
 	assert.Contains(t, walletNames["SUNET Wallet"], "https://wallet.sunet.se/cb?")
 	assert.Contains(t, walletNames["Test Wallet"], "https://test-wallet.example.com/authorize?")
+
+	// Order must be stable (sorted by name) — map iteration would shuffle them
+	assert.Equal(t, []string{"SUNET Wallet", "Test Wallet"}, []string{resp.WalletLinks[0].Name, resp.WalletLinks[1].Name})
 }
 
 // TestAuthorize_NoWalletLinks tests that no wallet links when supported_wallets is empty
 func TestAuthorize_NoWalletLinks(t *testing.T) {
 	ctx := t.Context()
 
-	client, mockDB := CreateTestClientWithMock(nil)
+	client, mockDB := CreateTestClientWithMock(t, nil)
 	client.cfg.Verifier.PublicURL = "https://verifier.example.com"
 	client.cfg.Verifier.Outbound.OIDCProvider.SessionDuration = 900
 	// No supported wallets configured
@@ -1541,12 +1569,14 @@ func TestAuthorize_NoWalletLinks(t *testing.T) {
 	mockDB.Clients.Create(ctx, dbClient) // #nosec G104
 
 	req := &AuthorizeRequest{
-		ResponseType: "code",
-		ClientID:     "no-wallets-client",
-		RedirectURI:  "https://example.com/callback",
-		Scope:        "openid profile",
-		State:        "test-state",
-		Nonce:        "test-nonce",
+		ResponseType:        "code",
+		ClientID:            "no-wallets-client",
+		RedirectURI:         "https://example.com/callback",
+		Scope:               "openid profile",
+		State:               "test-state",
+		Nonce:               "test-nonce",
+		CodeChallenge:       "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM",
+		CodeChallengeMethod: "S256",
 	}
 
 	resp, err := client.Authorize(ctx, req)
@@ -1556,13 +1586,103 @@ func TestAuthorize_NoWalletLinks(t *testing.T) {
 	assert.Empty(t, resp.WalletLinks)
 }
 
+// TestAuthorize_NonASCIIWalletQRCodeBinding is a regression test for non-ASCII
+// supported wallet display names (e.g. "Möbius Wallet"). Authorize must emit a
+// QueryEscaped wallet= query parameter, and Binding.Request for
+// GET /qr/:session_id?wallet=... must accept that value. Previously printascii
+// on GetQRCodeRequest.WalletName caused a 400 after the browser followed the
+// authorize QR URL.
+func TestAuthorize_NonASCIIWalletQRCodeBinding(t *testing.T) {
+	ctx := t.Context()
+	const walletName = "Möbius Wallet"
+
+	client, mockDB := CreateTestClientWithMock(t, nil)
+	client.cfg.Verifier.PublicURL = "https://verifier.example.com"
+	client.cfg.Verifier.Outbound.OIDCProvider.SessionDuration = 900
+	client.cfg.Verifier.SupportedWallets = map[string]string{
+		walletName: "https://wallet.moebius.example/cb",
+	}
+
+	template := createSimplePresentationTemplate(t, []string{"openid", "profile"})
+	client.AddPresentationTemplateForTesting(template)
+
+	dbClient := &db.Client{
+		ClientID:      "non-ascii-wallet-client",
+		RedirectURIs:  []string{"https://example.com/callback"},
+		ResponseTypes: []string{"code"},
+		AllowedScopes: []string{"openid", "profile"},
+	}
+	mockDB.Clients.Create(ctx, dbClient) // #nosec G104
+
+	resp, err := client.Authorize(ctx, &AuthorizeRequest{
+		ResponseType:        "code",
+		ClientID:            "non-ascii-wallet-client",
+		RedirectURI:         "https://example.com/callback",
+		Scope:               "openid profile",
+		State:               "test-state",
+		Nonce:               "test-nonce",
+		CodeChallenge:       "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM",
+		CodeChallengeMethod: "S256",
+	})
+	require.NoError(t, err)
+	require.NotNil(t, resp)
+	require.Len(t, resp.WalletLinks, 1)
+
+	link := resp.WalletLinks[0]
+	assert.Equal(t, walletName, link.Name)
+	assert.Contains(t, link.QRCodeImageURL, "/qr/"+resp.SessionID)
+	assert.Contains(t, link.QRCodeImageURL, "wallet="+url.QueryEscape(walletName))
+
+	httpHelpers := installProductionGinValidator(t)
+
+	w := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(w)
+	c.Request = httptest.NewRequest(http.MethodGet, link.QRCodeImageURL, nil)
+	c.Params = gin.Params{{Key: "session_id", Value: resp.SessionID}}
+
+	bound := &GetQRCodeRequest{}
+	err = httpHelpers.Binding.Request(ctx, c, bound)
+	require.NoError(t, err, "GET /qr/:session_id?wallet=... must accept QueryEscaped non-ASCII wallet names")
+	assert.Equal(t, resp.SessionID, bound.SessionID)
+	assert.Equal(t, walletName, bound.WalletName)
+
+	qrResp, err := client.GetQRCode(ctx, bound)
+	require.NoError(t, err)
+	require.NotNil(t, qrResp)
+	assert.NotEmpty(t, qrResp.ImageData)
+}
+
+// installProductionGinValidator installs the same gin struct validator used by
+// the verifier HTTP server so Binding.Request exercises printascii/max tags.
+func installProductionGinValidator(t *testing.T) *httphelpers.Client {
+	t.Helper()
+	gin.SetMode(gin.TestMode)
+
+	log := logger.NewSimple("httphelper")
+	tracer, err := trace.NewForTesting(t.Context(), "httphelper", log)
+	require.NoError(t, err)
+
+	helpers, err := httphelpers.New(t.Context(), tracer, &model.Cfg{}, log)
+	require.NoError(t, err)
+
+	validator, err := helpers.Binding.Validator()
+	require.NoError(t, err)
+
+	original := binding.Validator
+	binding.Validator = validator
+	t.Cleanup(func() { binding.Validator = original })
+
+	return helpers
+}
+
 // TestGetQRCode tests QR code generation
 func TestGetQRCode(t *testing.T) {
 	ctx := t.Context()
-	client, _ := CreateTestClientWithMock(nil)
+	client, _ := CreateTestClientWithMock(t, nil)
 	client.cfg.Verifier.SupportedWallets = map[string]string{
-		"SUNET Wallet": "https://wallet.sunet.se/cb",
-		"Test Wallet":  "https://test-wallet.example.com/authorize",
+		"SUNET Wallet":  "https://wallet.sunet.se/cb",
+		"Test Wallet":   "https://test-wallet.example.com/authorize",
+		"Möbius Wallet": "https://wallet.moebius.example/cb",
 	}
 
 	// Create a test session
@@ -1615,6 +1735,19 @@ func TestGetQRCode(t *testing.T) {
 			},
 		},
 		{
+			name: "non-ASCII web wallet name",
+			req: &GetQRCodeRequest{
+				SessionID:  "test-session-123",
+				WalletName: "Möbius Wallet",
+			},
+			wantErr: nil,
+			checkResp: func(t *testing.T, resp *GetQRCodeResponse) {
+				assert.NotNil(t, resp)
+				assert.NotEmpty(t, resp.ImageData)
+				assert.True(t, len(resp.ImageData) > 0)
+			},
+		},
+		{
 			name: "unknown wallet name returns error",
 			req: &GetQRCodeRequest{
 				SessionID:  "test-session-123",
@@ -1643,7 +1776,7 @@ func TestGetQRCode(t *testing.T) {
 // TestPollSession tests session polling
 func TestPollSession(t *testing.T) {
 	ctx := t.Context()
-	client, _ := CreateTestClientWithMock(nil)
+	client, _ := CreateTestClientWithMock(t, nil)
 
 	// Create test sessions with different statuses
 	pendingSession := &cache.AuthorizationContext{
@@ -1725,7 +1858,7 @@ func TestPollSession(t *testing.T) {
 // TestGetUserInfo tests the stateless UserInfo endpoint with JWT access tokens
 func TestGetUserInfo(t *testing.T) {
 	ctx := t.Context()
-	client, _ := CreateTestClientWithMock(&model.Cfg{
+	client, _ := CreateTestClientWithMock(t, &model.Cfg{
 		Verifier: &model.Verifier{
 			PublicURL: "https://verifier.example.com",
 			Outbound: model.VerifierOutbound{
@@ -1737,7 +1870,7 @@ func TestGetUserInfo(t *testing.T) {
 					CodeDuration:        600,
 					AccessTokenDuration: 3600,
 					IDTokenDuration:     3600,
-					EnableUserInfo:      true,
+					EnableUserInfo:      new(true),
 				},
 			},
 		},
@@ -1937,7 +2070,7 @@ func TestGetOIDCRequestObject(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			client, _ := CreateTestClientWithMock(nil)
+			client, _ := CreateTestClientWithMock(t, nil)
 
 			// Generate RSA key for signing
 			key, err := rsa.GenerateKey(rand.Reader, 2048)
@@ -2029,7 +2162,7 @@ func TestProcessCallback(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			client, _ := CreateTestClientWithMock(nil)
+			client, _ := CreateTestClientWithMock(t, nil)
 
 			// Setup session if needed
 			if tt.authCtxSetup != nil {
@@ -2042,6 +2175,16 @@ func TestProcessCallback(t *testing.T) {
 					RedirectURI: "https://client.example.com/callback",
 					Scopes:      []string{"openid"},
 					State:       "client-state",
+					// Authorize builds one for every session this flow
+					// creates, so a fixture without it is not a session
+					// ProcessDirectPost can ever be handed - and the
+					// response gate now refuses one, since a request it
+					// cannot recover is a request it cannot check against.
+					DCQLQuery: &openid4vp.DCQL{Credentials: []openid4vp.CredentialQuery{{
+						ID:     "pid",
+						Format: openid4vp.FormatSDJWTVC,
+						Meta:   openid4vp.MetaQuery{VCTValues: []string{"urn:eudi:pid:1"}},
+					}}},
 				}
 				tt.authCtxSetup(authCtx)
 				err := client.cacheService.AuthContext.Create(ctx, authCtx)
@@ -2137,7 +2280,7 @@ func TestGetJWKS_KeyTypes(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			client, _ := CreateTestClientWithMock(nil)
+			client, _ := CreateTestClientWithMock(t, nil)
 
 			// Setup key
 			key := tt.setupKey()
@@ -2175,6 +2318,7 @@ func TestProcessDirectPost(t *testing.T) {
 		expectError            bool
 		expectedErrorType      error
 		expectShowCredentials  bool
+		expectWalletRedirect   bool
 		expectedStatus         cache.SessionStatus
 	}{
 		{ // #nosec G101
@@ -2269,11 +2413,38 @@ func TestProcessDirectPost(t *testing.T) {
 			expectError:    false,
 			expectedStatus: cache.SessionStatusCodeIssued,
 		},
+		{ // #nosec G101
+			name:      "same-device web wallet returns RP redirect_uri",
+			sessionID: "session-dp-8",
+			vpToken:   "eyJhbGciOiJFUzI1NiJ9.test-payload.signature",
+			authCtxSetup: func(s *cache.AuthorizationContext) {
+				s.Status = cache.SessionStatusPending
+				s.RedirectURI = "https://client.example.com/callback"
+				s.State = "client-state"
+				s.WalletFollowsRedirect = true
+			},
+			expectError:          false,
+			expectWalletRedirect: true,
+			expectedStatus:       cache.SessionStatusCodeIssued,
+		},
+		{ // #nosec G101
+			name:      "same-device web wallet without redirect URI",
+			sessionID: "session-dp-9",
+			vpToken:   "eyJhbGciOiJFUzI1NiJ9.test-payload.signature",
+			authCtxSetup: func(s *cache.AuthorizationContext) {
+				s.Status = cache.SessionStatusPending
+				s.RedirectURI = ""
+				s.State = "client-state"
+				s.WalletFollowsRedirect = true
+			},
+			expectError:    false,
+			expectedStatus: cache.SessionStatusCodeIssued,
+		},
 	}
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			client, _ := CreateTestClientWithMock(nil)
+			client, _ := CreateTestClientWithMock(t, nil)
 
 			// Setup session if needed
 			if tt.authCtxSetup != nil {
@@ -2286,6 +2457,16 @@ func TestProcessDirectPost(t *testing.T) {
 					RedirectURI: "https://client.example.com/callback",
 					Scopes:      []string{"openid"},
 					State:       "client-state",
+					// Authorize builds one for every session this flow
+					// creates, so a fixture without it is not a session
+					// ProcessDirectPost can ever be handed - and the
+					// response gate now refuses one, since a request it
+					// cannot recover is a request it cannot check against.
+					DCQLQuery: &openid4vp.DCQL{Credentials: []openid4vp.CredentialQuery{{
+						ID:     "pid",
+						Format: openid4vp.FormatSDJWTVC,
+						Meta:   openid4vp.MetaQuery{VCTValues: []string{"urn:eudi:pid:1"}},
+					}}},
 				}
 				tt.authCtxSetup(authCtx)
 				err := client.cacheService.AuthContext.Create(ctx, authCtx)
@@ -2318,9 +2499,13 @@ func TestProcessDirectPost(t *testing.T) {
 				if tt.expectShowCredentials {
 					// Should redirect to display page
 					assert.Contains(t, resp.RedirectURI, "/verification/display/")
+				} else if tt.expectWalletRedirect {
+					assert.Contains(t, resp.RedirectURI, "https://client.example.com/callback")
+					assert.Contains(t, resp.RedirectURI, "state=client-state")
+					assert.Contains(t, resp.RedirectURI, "code="+authCtx.Code)
 				} else {
-					// Direct post must NOT return redirect_uri; the browser
-					// picks up the redirect via the poll endpoint instead.
+					// Cross-device: omit redirect_uri so the /authorize
+					// poller performs the RP redirect instead of the wallet.
 					assert.Empty(t, resp.RedirectURI)
 				}
 			}
@@ -2328,9 +2513,37 @@ func TestProcessDirectPost(t *testing.T) {
 	}
 }
 
+func TestAuthorizationCodeRedirectURI(t *testing.T) {
+	t.Run("nil session", func(t *testing.T) {
+		got, err := authorizationCodeRedirectURI(nil)
+		require.NoError(t, err)
+		assert.Empty(t, got)
+	})
+	t.Run("empty redirect URI", func(t *testing.T) {
+		got, err := authorizationCodeRedirectURI(&cache.AuthorizationContext{
+			Code:  "abc",
+			State: "xyz",
+		})
+		require.NoError(t, err)
+		assert.Empty(t, got)
+	})
+	t.Run("appends code and state", func(t *testing.T) {
+		got, err := authorizationCodeRedirectURI(&cache.AuthorizationContext{
+			RedirectURI: "https://rp.example.com/cb?foo=bar",
+			Code:        "auth-code",
+			State:       "rp-state",
+		})
+		require.NoError(t, err)
+		assert.Contains(t, got, "https://rp.example.com/cb")
+		assert.Contains(t, got, "foo=bar")
+		assert.Contains(t, got, "code=auth-code")
+		assert.Contains(t, got, "state=rp-state")
+	})
+}
+
 // TestContainsOIDC tests the containsOIDC helper method
 func TestContainsOIDC(t *testing.T) {
-	client, _ := CreateTestClientWithMock(nil)
+	client, _ := CreateTestClientWithMock(t, nil)
 
 	tests := []struct {
 		name     string
@@ -2403,7 +2616,14 @@ func TestGetDiscoveryMetadata(t *testing.T) {
 		},
 	}
 
-	client, _ := CreateTestClientWithMock(cfg)
+	// Explicitly off. This assertion used to ride on the test harness's
+	// zero value, which read as "disabled" only while EnableUserInfo was a
+	// plain bool - the configured default is true, so a real deployment
+	// always advertised userinfo_endpoint and this test pinned the
+	// opposite of what shipped (SUNET/vc#753).
+	cfg.Verifier.Outbound.OIDCProvider.EnableUserInfo = new(false)
+
+	client, _ := CreateTestClientWithMock(t, cfg)
 
 	// Test getting discovery metadata
 	metadata, err := client.GetDiscoveryMetadata(ctx)
@@ -2414,7 +2634,7 @@ func TestGetDiscoveryMetadata(t *testing.T) {
 	assert.Equal(t, "https://verifier.example.com", metadata.Issuer)
 	assert.Equal(t, "https://verifier.example.com/authorize", metadata.AuthorizationEndpoint)
 	assert.Equal(t, "https://verifier.example.com/token", metadata.TokenEndpoint)
-	assert.Empty(t, metadata.UserInfoEndpoint, "userinfo_endpoint should be omitted when EnableUserInfo is false")
+	assert.Empty(t, metadata.UserInfoEndpoint, "userinfo_endpoint must be omitted when enable_userinfo is off")
 	assert.Equal(t, "https://verifier.example.com/jwks", metadata.JwksURI)
 
 	// Verify supported features
@@ -2475,7 +2695,7 @@ func TestGetDiscoveryMetadata_NoCredentials(t *testing.T) {
 		},
 	}
 
-	client, _ := CreateTestClientWithMock(cfg)
+	client, _ := CreateTestClientWithMock(t, cfg)
 
 	metadata, err := client.GetDiscoveryMetadata(ctx)
 	assert.NoError(t, err)
@@ -2523,7 +2743,7 @@ func TestGetDiscoveryMetadata_CustomExternalURL(t *testing.T) {
 							Issuer:         tt.externalURL,
 							SubjectType:    "public",
 							SubjectSalt:    "test-salt",
-							EnableUserInfo: true,
+							EnableUserInfo: new(true),
 						},
 					},
 					Inbound: model.VerifierInbound{
@@ -2534,7 +2754,7 @@ func TestGetDiscoveryMetadata_CustomExternalURL(t *testing.T) {
 				},
 			}
 
-			client, _ := CreateTestClientWithMock(cfg)
+			client, _ := CreateTestClientWithMock(t, cfg)
 
 			metadata, err := client.GetDiscoveryMetadata(ctx)
 			assert.NoError(t, err)
@@ -2565,7 +2785,7 @@ func TestGetJWKS(t *testing.T) {
 	}
 
 	t.Run("RSA key", func(t *testing.T) {
-		client, _ := CreateTestClientWithMock(cfg)
+		client, _ := CreateTestClientWithMock(t, cfg)
 
 		// Set signing key for testing
 		privateKey := generateTestRSAKey(t)
@@ -2589,7 +2809,7 @@ func TestGetJWKS(t *testing.T) {
 	})
 
 	t.Run("ECDSA key", func(t *testing.T) {
-		client, _ := CreateTestClientWithMock(cfg)
+		client, _ := CreateTestClientWithMock(t, cfg)
 
 		// Set ECDSA signing key for testing
 		privateKey := generateTestECDSAKey(t)
@@ -2613,7 +2833,7 @@ func TestGetJWKS(t *testing.T) {
 	})
 
 	t.Run("unsupported key type", func(t *testing.T) {
-		client, _ := CreateTestClientWithMock(cfg)
+		client, _ := CreateTestClientWithMock(t, cfg)
 
 		// Set an unsupported key type (string instead of crypto key)
 		err := client.SetSigningKeyForTesting("not-a-crypto-key")
@@ -2624,7 +2844,7 @@ func TestGetJWKS(t *testing.T) {
 	})
 
 	t.Run("no signing key set", func(t *testing.T) {
-		client, _ := CreateTestClientWithMock(cfg)
+		client, _ := CreateTestClientWithMock(t, cfg)
 
 		// Don't set any signing key - signingKey will be nil
 
@@ -2661,7 +2881,7 @@ func BenchmarkGetDiscoveryMetadata(b *testing.B) {
 		},
 	}
 
-	client, _ := CreateTestClientWithMock(cfg)
+	client, _ := CreateTestClientWithMock(b, cfg)
 
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
@@ -2684,7 +2904,7 @@ func BenchmarkGetJWKS(b *testing.B) {
 		},
 	}
 
-	client, _ := CreateTestClientWithMock(cfg)
+	client, _ := CreateTestClientWithMock(b, cfg)
 
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
@@ -2760,7 +2980,7 @@ func TestMatchRedirectURI(t *testing.T) {
 			},
 		},
 	}
-	client, _ := CreateTestClientWithMock(cfg)
+	client, _ := CreateTestClientWithMock(t, cfg)
 
 	tests := []struct {
 		name       string
@@ -2863,7 +3083,7 @@ func TestBuildOpenID4VPAuthzRequest(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			result, _, err := buildOpenID4VPAuthzRequest(tt.publicURL, tt.sessionID)
+			result, _, err := buildOpenID4VPAuthzRequest(tt.publicURL, tt.sessionID, "x509_san_dns:verifier.example.com")
 			if tt.wantErr {
 				require.Error(t, err)
 				return

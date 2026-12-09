@@ -21,19 +21,24 @@ type ClientRegistrationRequest struct {
 	// REQUIRED or OPTIONAL OAuth 2.0 parameters
 	RedirectURIs            []string `json:"redirect_uris,omitempty" validate:"required,min=1,dive,redirect_uri"`
 	TokenEndpointAuthMethod string   `json:"token_endpoint_auth_method,omitempty" default:"client_secret_basic" validate:"omitempty,oneof=client_secret_basic client_secret_post none"`
-	GrantTypes              []string `json:"grant_types,omitempty" default:"[\"authorization_code\"]" validate:"omitempty,dive,oneof=authorization_code refresh_token"`
-	ResponseTypes           []string `json:"response_types,omitempty" default:"[\"code\"]" validate:"omitempty,dive,oneof=code"`
-	ClientName              string   `json:"client_name,omitempty"`
-	ClientURI               string   `json:"client_uri,omitempty" validate:"omitempty,httpsurl"`
-	LogoURI                 string   `json:"logo_uri,omitempty" validate:"omitempty,httpsurl"`
-	Scope                   string   `json:"scope,omitempty" default:"openid"`
-	Contacts                []string `json:"contacts,omitempty"`
-	TosURI                  string   `json:"tos_uri,omitempty" validate:"omitempty,httpsurl"`
-	PolicyURI               string   `json:"policy_uri,omitempty" validate:"omitempty,httpsurl"`
-	JWKSUri                 string   `json:"jwks_uri,omitempty" validate:"omitempty,excluded_with=JWKS"`
-	JWKS                    any      `json:"jwks,omitempty"`
-	SoftwareID              string   `json:"software_id,omitempty"`
-	SoftwareVersion         string   `json:"software_version,omitempty"`
+	// authorization_code only. RFC 7591 2 lets the server reject requested
+	// metadata it will not honour, and the token endpoint implements no
+	// other grant - registering a client for refresh_token produced a
+	// registration whose grant_types the OP would always refuse, and which
+	// its own discovery document did not advertise (SUNET/vc#756).
+	GrantTypes      []string `json:"grant_types,omitempty" default:"[\"authorization_code\"]" validate:"omitempty,dive,oneof=authorization_code"`
+	ResponseTypes   []string `json:"response_types,omitempty" default:"[\"code\"]" validate:"omitempty,dive,oneof=code"`
+	ClientName      string   `json:"client_name,omitempty"`
+	ClientURI       string   `json:"client_uri,omitempty" validate:"omitempty,httpsurl"`
+	LogoURI         string   `json:"logo_uri,omitempty" validate:"omitempty,httpsurl"`
+	Scope           string   `json:"scope,omitempty" default:"openid"`
+	Contacts        []string `json:"contacts,omitempty"`
+	TosURI          string   `json:"tos_uri,omitempty" validate:"omitempty,httpsurl"`
+	PolicyURI       string   `json:"policy_uri,omitempty" validate:"omitempty,httpsurl"`
+	JWKSURI         string   `json:"jwks_uri,omitempty" validate:"omitempty,excluded_with=JWKS"`
+	JWKS            any      `json:"jwks,omitempty"`
+	SoftwareID      string   `json:"software_id,omitempty"`
+	SoftwareVersion string   `json:"software_version,omitempty"`
 
 	// OpenID Connect specific
 	ApplicationType         string   `json:"application_type,omitempty" default:"web" validate:"omitempty,oneof=web native"`
@@ -51,7 +56,11 @@ type ClientRegistrationRequest struct {
 	RequestURIs             []string `json:"request_uris,omitempty"`
 
 	// PKCE (RFC 7636)
-	CodeChallengeMethod string `json:"code_challenge_method,omitempty" default:"S256" validate:"omitempty,oneof=S256 plain"`
+	// S256 only, matching what /authorize will accept and what discovery
+	// advertises. "plain" was accepted here and then rejected at the
+	// authorization endpoint, so a registration could succeed while
+	// declaring a method the OP would never honour (SUNET/vc#757).
+	CodeChallengeMethod string `json:"code_challenge_method,omitempty" default:"S256" validate:"omitempty,oneof=S256"`
 }
 
 // ClientRegistrationResponse represents RFC 7591 client registration response
@@ -71,7 +80,7 @@ type ClientRegistrationResponse struct {
 	Contacts                []string `json:"contacts,omitempty"`
 	TosURI                  string   `json:"tos_uri,omitempty"`
 	PolicyURI               string   `json:"policy_uri,omitempty"`
-	JWKSUri                 string   `json:"jwks_uri,omitempty"`
+	JWKSURI                 string   `json:"jwks_uri,omitempty"`
 	JWKS                    any      `json:"jwks,omitempty"`
 	SoftwareID              string   `json:"software_id,omitempty"`
 	SoftwareVersion         string   `json:"software_version,omitempty"`
@@ -133,8 +142,19 @@ func (c *Client) RegisterClient(ctx context.Context, req *ClientRegistrationRequ
 		allowedScopes = strings.Split(req.Scope, " ")
 	}
 
-	// Determine if PKCE is required
-	requirePKCE := req.CodeChallengeMethod != ""
+	// Registration stores no PKCE policy of its own.
+	//
+	// This read `req.CodeChallengeMethod != ""`, which looked like an
+	// opt-in and could not be false: the field carries `default:"S256"` and
+	// bindings apply defaults before binding, so it is never empty
+	// (SUNET/vc#757). Whichever way it had gone, it let a client's own
+	// registration request decide the policy it is held to.
+	//
+	// PKCE is still required of this client - pkceRequired falls through to
+	// the OP's require_pkce, which defaults to true. Leaving the record
+	// unpinned is what lets an operator relax that policy for dynamic and
+	// static clients alike, instead of only the ones written in YAML.
+	requirePKCE := false
 	requireCodeChallenge := requirePKCE
 
 	// Create client in database
@@ -148,7 +168,7 @@ func (c *Client) RegisterClient(ctx context.Context, req *ClientRegistrationRequ
 		TokenEndpointAuthMethod:     req.TokenEndpointAuthMethod,
 		AllowedScopes:               allowedScopes,
 		SubjectType:                 req.SubjectType,
-		JWKSUri:                     req.JWKSUri,
+		JWKSURI:                     req.JWKSURI,
 		JWKS:                        req.JWKS,
 		RequirePKCE:                 requirePKCE,
 		RequireCodeChallenge:        requireCodeChallenge,
@@ -201,7 +221,7 @@ func (c *Client) RegisterClient(ctx context.Context, req *ClientRegistrationRequ
 		Contacts:                req.Contacts,
 		TosURI:                  req.TosURI,
 		PolicyURI:               req.PolicyURI,
-		JWKSUri:                 req.JWKSUri,
+		JWKSURI:                 req.JWKSURI,
 		JWKS:                    req.JWKS,
 		SoftwareID:              req.SoftwareID,
 		SoftwareVersion:         req.SoftwareVersion,
@@ -264,37 +284,35 @@ func (c *Client) GetClientInformation(ctx context.Context, req *GetClientInforma
 	}
 
 	response := &ClientInformationResponse{
-		ClientRegistrationResponse: ClientRegistrationResponse{
-			ClientID:                req.ClientID,
-			ClientIDIssuedAt:        client.ClientIDIssuedAt,
-			ClientSecretExpiresAt:   client.ClientSecretExpiresAt,
-			RedirectURIs:            client.RedirectURIs,
-			TokenEndpointAuthMethod: client.TokenEndpointAuthMethod,
-			GrantTypes:              client.GrantTypes,
-			ResponseTypes:           client.ResponseTypes,
-			ClientName:              client.ClientName,
-			ClientURI:               client.ClientURI,
-			LogoURI:                 client.LogoURI,
-			Scope:                   scope,
-			Contacts:                client.Contacts,
-			TosURI:                  client.TosURI,
-			PolicyURI:               client.PolicyURI,
-			JWKSUri:                 client.JWKSUri,
-			JWKS:                    client.JWKS,
-			SoftwareID:              client.SoftwareID,
-			SoftwareVersion:         client.SoftwareVersion,
-			RegistrationClientURI:   registrationClientURI,
-			ApplicationType:         client.ApplicationType,
-			SectorIdentifierURI:     client.SectorIdentifierURI,
-			SubjectType:             client.SubjectType,
-			IDTokenSignedRespAlg:    client.IDTokenSignedResponseAlg,
-			DefaultMaxAge:           client.DefaultMaxAge,
-			RequireAuthTime:         client.RequireAuthTime,
-			DefaultACRValues:        client.DefaultACRValues,
-			InitiateLoginURI:        client.InitiateLoginURI,
-			RequestURIs:             client.RequestURIs,
-			CodeChallengeMethod:     client.CodeChallengeMethod,
-		},
+		ClientID:                req.ClientID,
+		ClientIDIssuedAt:        client.ClientIDIssuedAt,
+		ClientSecretExpiresAt:   client.ClientSecretExpiresAt,
+		RedirectURIs:            client.RedirectURIs,
+		TokenEndpointAuthMethod: client.TokenEndpointAuthMethod,
+		GrantTypes:              client.GrantTypes,
+		ResponseTypes:           client.ResponseTypes,
+		ClientName:              client.ClientName,
+		ClientURI:               client.ClientURI,
+		LogoURI:                 client.LogoURI,
+		Scope:                   scope,
+		Contacts:                client.Contacts,
+		TosURI:                  client.TosURI,
+		PolicyURI:               client.PolicyURI,
+		JWKSURI:                 client.JWKSURI,
+		JWKS:                    client.JWKS,
+		SoftwareID:              client.SoftwareID,
+		SoftwareVersion:         client.SoftwareVersion,
+		RegistrationClientURI:   registrationClientURI,
+		ApplicationType:         client.ApplicationType,
+		SectorIdentifierURI:     client.SectorIdentifierURI,
+		SubjectType:             client.SubjectType,
+		IDTokenSignedRespAlg:    client.IDTokenSignedResponseAlg,
+		DefaultMaxAge:           client.DefaultMaxAge,
+		RequireAuthTime:         client.RequireAuthTime,
+		DefaultACRValues:        client.DefaultACRValues,
+		InitiateLoginURI:        client.InitiateLoginURI,
+		RequestURIs:             client.RequestURIs,
+		CodeChallengeMethod:     client.CodeChallengeMethod,
 	}
 
 	return response, nil
@@ -382,8 +400,8 @@ func (c *Client) UpdateClient(ctx context.Context, req *UpdateClientRequest) (*C
 	if clientReg.SubjectType != "" {
 		client.SubjectType = clientReg.SubjectType
 	}
-	if clientReg.JWKSUri != "" {
-		client.JWKSUri = clientReg.JWKSUri
+	if clientReg.JWKSURI != "" {
+		client.JWKSURI = clientReg.JWKSURI
 	}
 	if clientReg.JWKS != nil {
 		client.JWKS = clientReg.JWKS
@@ -408,9 +426,12 @@ func (c *Client) UpdateClient(ctx context.Context, req *UpdateClientRequest) (*C
 	}
 	if clientReg.CodeChallengeMethod != "" {
 		client.CodeChallengeMethod = clientReg.CodeChallengeMethod
-		client.RequirePKCE = true
-		client.RequireCodeChallenge = true
 	}
+	// CodeChallengeMethod is stored as metadata only; it does not decide
+	// whether PKCE is enforced. For a dynamic client pkceRequired consults
+	// the OP policy and the public-client rule, never db.Client.RequirePKCE,
+	// so the only update that moves the requirement is
+	// token_endpoint_auth_method changing to or from "none" (SUNET/vc#757).
 
 	// Update in database
 	err = c.db.Clients.Update(ctx, client)
@@ -441,7 +462,7 @@ func (c *Client) UpdateClient(ctx context.Context, req *UpdateClientRequest) (*C
 		Contacts:                client.Contacts,
 		TosURI:                  client.TosURI,
 		PolicyURI:               client.PolicyURI,
-		JWKSUri:                 client.JWKSUri,
+		JWKSURI:                 client.JWKSURI,
 		JWKS:                    client.JWKS,
 		SoftwareID:              client.SoftwareID,
 		SoftwareVersion:         client.SoftwareVersion,

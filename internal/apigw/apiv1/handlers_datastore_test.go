@@ -4,9 +4,12 @@ import (
 	"testing"
 	"time"
 
+	"github.com/SUNET/vc/internal/apigw/cache"
 	"github.com/SUNET/vc/pkg/helpers"
 	"github.com/SUNET/vc/pkg/logger"
 	"github.com/SUNET/vc/pkg/model"
+	"github.com/SUNET/vc/pkg/openid4vci"
+	"github.com/SUNET/vc/pkg/resourcereach"
 	"github.com/SUNET/vc/pkg/vcclient"
 
 	"github.com/stretchr/testify/assert"
@@ -173,6 +176,7 @@ func TestDatastoreList(t *testing.T) {
 
 	t.Run("list by identity", func(t *testing.T) {
 		reply, err := client.DatastoreList(t.Context(), &DatastoreListRequest{
+			Reach:             resourcereach.Everything(),
 			IdentityMappingID: "person-001",
 		})
 		require.NoError(t, err)
@@ -181,6 +185,7 @@ func TestDatastoreList(t *testing.T) {
 
 	t.Run("list by identity and scope", func(t *testing.T) {
 		reply, err := client.DatastoreList(t.Context(), &DatastoreListRequest{
+			Reach:             resourcereach.Everything(),
 			IdentityMappingID: "person-001",
 			Scope:             "ehic",
 		})
@@ -190,6 +195,7 @@ func TestDatastoreList(t *testing.T) {
 
 	t.Run("list by identity, scope, and source", func(t *testing.T) {
 		reply, err := client.DatastoreList(t.Context(), &DatastoreListRequest{
+			Reach:             resourcereach.Everything(),
 			AuthenticSource:   "SUNET",
 			IdentityMappingID: "person-001",
 			Scope:             "ehic",
@@ -201,6 +207,7 @@ func TestDatastoreList(t *testing.T) {
 
 	t.Run("no matches", func(t *testing.T) {
 		reply, err := client.DatastoreList(t.Context(), &DatastoreListRequest{
+			Reach:             resourcereach.Everything(),
 			IdentityMappingID: "non-existent",
 		})
 		require.NoError(t, err)
@@ -524,6 +531,7 @@ func TestMultipleDocumentsPerIdentity(t *testing.T) {
 	}
 
 	reply, err := client.DatastoreList(t.Context(), &DatastoreListRequest{
+		Reach:             resourcereach.Everything(),
 		AuthenticSource:   "SUNET",
 		IdentityMappingID: "person-001",
 	})
@@ -532,6 +540,7 @@ func TestMultipleDocumentsPerIdentity(t *testing.T) {
 
 	// Filter by scope
 	reply, err = client.DatastoreList(t.Context(), &DatastoreListRequest{
+		Reach:             resourcereach.Everything(),
 		AuthenticSource:   "SUNET",
 		IdentityMappingID: "person-001",
 		Scope:             "pda1",
@@ -576,6 +585,7 @@ func TestMultipleIdentitiesPerDocument(t *testing.T) {
 	t.Run("each identity can list the document", func(t *testing.T) {
 		for _, id := range []string{"person-A", "person-B"} {
 			reply, err := client.DatastoreList(t.Context(), &DatastoreListRequest{
+				Reach:             resourcereach.Everything(),
 				AuthenticSource:   "SUNET",
 				IdentityMappingID: id,
 				Scope:             "shared",
@@ -642,6 +652,7 @@ func TestMultipleIdentitiesPerDocument(t *testing.T) {
 
 		// person-A can no longer list
 		listReply, err := client.DatastoreList(t.Context(), &DatastoreListRequest{
+			Reach:             resourcereach.Everything(),
 			AuthenticSource:   "SUNET",
 			IdentityMappingID: "person-A",
 			Scope:             "shared",
@@ -651,6 +662,7 @@ func TestMultipleIdentitiesPerDocument(t *testing.T) {
 
 		// person-B still has access
 		listReply, err = client.DatastoreList(t.Context(), &DatastoreListRequest{
+			Reach:             resourcereach.Everything(),
 			AuthenticSource:   "SUNET",
 			IdentityMappingID: "person-B",
 			Scope:             "shared",
@@ -661,6 +673,7 @@ func TestMultipleIdentitiesPerDocument(t *testing.T) {
 		// person-C still has access
 		_ = identityStore // used in setup
 		listReply, err = client.DatastoreList(t.Context(), &DatastoreListRequest{
+			Reach:             resourcereach.Everything(),
 			AuthenticSource:   "SUNET",
 			IdentityMappingID: "person-C",
 			Scope:             "shared",
@@ -895,6 +908,7 @@ func TestDatastoreUpload(t *testing.T) {
 		require.NoError(t, err)
 
 		reply, err := client.DatastoreList(t.Context(), &DatastoreListRequest{
+			Reach:             resourcereach.Everything(),
 			AuthenticSource:   "SUNET",
 			IdentityMappingID: "list-person",
 			Scope:             "ehic",
@@ -914,4 +928,345 @@ func TestDatastoreDeleteNotFound(t *testing.T) {
 		AuthenticSource: "SUNET", Scope: "ehic", DocumentID: "no-such",
 	})
 	assert.Error(t, err)
+}
+
+// --- DatastorePreAuthOffer ---
+
+func newPreAuthOfferTestClient(t *testing.T) (*Client, *memoryDatastoreStore) {
+	t.Helper()
+	log, err := logger.New("test", "", false)
+	require.NoError(t, err)
+
+	datastore := newMemoryDatastoreStore()
+	authContextStore := cache.NewTestMemoryStore(10 * time.Minute)
+	docCache := cache.NewTestMemoryCache[map[string]*model.CompleteDocument](10 * time.Minute)
+
+	client := &Client{
+		log:            log,
+		datastoreStore: datastore,
+		cfg: &model.Cfg{
+			APIGW: &model.APIGW{
+				Delivery: model.APIGWDelivery{
+					CredentialOffers: model.CredentialOffers{
+						IssuerURL: "https://issuer.example.com",
+						Wallets:   map[string]model.CredentialOfferWallets{},
+					},
+				},
+				DataSources: model.DataSources{
+					Datastore: model.DatastoreConfig{
+						Scopes: map[string]model.DatastoreScope{
+							"pid":  {AuthProvider: model.AuthProviderPreAuth},
+							"ehic": {AuthProvider: model.AuthProviderPreAuth},
+						},
+					},
+				},
+			},
+		},
+		cacheService: &cache.Service{
+			AuthContext: authContextStore,
+			Document:    docCache,
+		},
+	}
+	return client, datastore
+}
+
+func TestDatastorePreAuthOffer_Success(t *testing.T) {
+	client, datastore := newPreAuthOfferTestClient(t)
+
+	seedDoc(t, datastore, "SUNET", "pid", "doc-1", []string{"person-1"}, map[string]any{
+		"family_name": "Doe",
+		"given_name":  "John",
+	})
+
+	reply, err := client.DatastorePreAuthOffer(t.Context(), &DatastorePreAuthOfferRequest{
+		AuthenticSource: "SUNET",
+		Scope:           "pid",
+		DocumentID:      "doc-1",
+	})
+
+	require.NoError(t, err)
+	require.NotNil(t, reply)
+
+	// Verify credential offer fields
+	assert.Equal(t, "https://issuer.example.com", reply.CredentialOffer.CredentialIssuer)
+	assert.Equal(t, []string{"pid"}, reply.CredentialOffer.CredentialConfigurationIDs)
+	assert.NotEmpty(t, reply.CredentialOffer.ID)
+
+	// Verify the offer contains a pre-authorized code grant
+	grant, ok := reply.CredentialOffer.Grants[openid4vci.GrantTypePreAuthorizedCode]
+	require.True(t, ok, "offer should contain pre-authorized_code grant")
+	require.NotNil(t, grant)
+
+	// Verify credential offer URL
+	assert.Contains(t, reply.CredentialOfferURL, "openid-credential-offer://")
+	assert.Contains(t, reply.CredentialOfferURL, "credential_offer")
+}
+
+func TestDatastorePreAuthOffer_IssuanceStatusTracked(t *testing.T) {
+	client, datastore := newPreAuthOfferTestClient(t)
+	client.cacheService.IssuanceStatus = cache.NewTestMemoryCache[*cache.IssuanceStatusRecord](time.Hour)
+
+	seedDoc(t, datastore, "SUNET", "pid", "doc-1", []string{"person-1"}, map[string]any{"family_name": "Doe"})
+
+	reply, err := client.DatastorePreAuthOffer(t.Context(), &DatastorePreAuthOfferRequest{
+		AuthenticSource: "SUNET",
+		Scope:           "pid",
+		DocumentID:      "doc-1",
+	})
+	require.NoError(t, err)
+	require.NotEmpty(t, reply.IssuanceID)
+	assert.NotEqual(t, reply.CredentialOffer.ID, reply.IssuanceID, "the pre-authorized code is a bearer secret and must not double as the status handle")
+
+	authCtx, err := client.cacheService.AuthContext.GetByID(t.Context(), reply.CredentialOffer.ID)
+	require.NoError(t, err)
+	assert.Equal(t, reply.IssuanceID, authCtx.IssuanceID)
+
+	status, err := client.IssuanceStatus(t.Context(), &IssuanceStatusRequest{
+		IssuanceID: reply.IssuanceID, AuthenticSource: "SUNET", Scope: "pid",
+	})
+	require.NoError(t, err)
+	assert.Equal(t, IssuanceStatusOfferCreated, status.Status)
+}
+
+func TestDatastorePreAuthOffer_DocumentNotFound(t *testing.T) {
+	client, _ := newPreAuthOfferTestClient(t)
+
+	reply, err := client.DatastorePreAuthOffer(t.Context(), &DatastorePreAuthOfferRequest{
+		AuthenticSource: "SUNET",
+		Scope:           "pid",
+		DocumentID:      "nonexistent",
+	})
+
+	require.Error(t, err)
+	assert.Nil(t, reply)
+	assert.ErrorIs(t, err, helpers.ErrNoDocumentFound)
+}
+
+func TestDatastorePreAuthOffer_AuthContextPersisted(t *testing.T) {
+	client, datastore := newPreAuthOfferTestClient(t)
+
+	seedDoc(t, datastore, "SUNET", "ehic", "doc-2", []string{"person-2"}, map[string]any{
+		"card_number": "SE123456",
+	})
+
+	reply, err := client.DatastorePreAuthOffer(t.Context(), &DatastorePreAuthOfferRequest{
+		AuthenticSource: "SUNET",
+		Scope:           "ehic",
+		DocumentID:      "doc-2",
+	})
+	require.NoError(t, err)
+
+	// Verify the auth context was saved by retrieving it
+	preAuthCode := reply.CredentialOffer.ID
+	authCtx, err := client.cacheService.AuthContext.GetByID(t.Context(), preAuthCode)
+	require.NoError(t, err)
+	require.NotNil(t, authCtx)
+
+	assert.Equal(t, preAuthCode, authCtx.SessionID)
+	assert.Equal(t, preAuthCode, authCtx.Code)
+	assert.Equal(t, "code_issued", string(authCtx.Status))
+	assert.Equal(t, []string{"ehic"}, authCtx.Scopes)
+	assert.Equal(t, "datastore", authCtx.DataSource)
+	assert.NotEmpty(t, authCtx.Nonce)
+	assert.True(t, authCtx.ExpiresAt > time.Now().Unix())
+}
+
+func TestDatastorePreAuthOffer_DocumentDataCached(t *testing.T) {
+	client, datastore := newPreAuthOfferTestClient(t)
+
+	docData := map[string]any{
+		"family_name": "Smith",
+		"given_name":  "Jane",
+		"birth_date":  "1990-05-15",
+	}
+	seedDoc(t, datastore, "SUNET", "pid", "doc-3", []string{"person-3"}, docData)
+
+	reply, err := client.DatastorePreAuthOffer(t.Context(), &DatastorePreAuthOfferRequest{
+		AuthenticSource: "SUNET",
+		Scope:           "pid",
+		DocumentID:      "doc-3",
+	})
+	require.NoError(t, err)
+
+	// Verify the document data was cached for the credential endpoint
+	preAuthCode := reply.CredentialOffer.ID
+	assert.True(t, client.HasVCIDocuments(t.Context(), preAuthCode))
+}
+
+func TestDatastorePreAuthOffer_PINDisabledByDefault(t *testing.T) {
+	client, datastore := newPreAuthOfferTestClient(t)
+	seedDoc(t, datastore, "SUNET", "pid", "doc-p1", []string{"person-1"}, map[string]any{"family_name": "Doe"})
+
+	reply, err := client.DatastorePreAuthOffer(t.Context(), &DatastorePreAuthOfferRequest{
+		AuthenticSource: "SUNET",
+		Scope:           "pid",
+		DocumentID:      "doc-p1",
+	})
+	require.NoError(t, err)
+
+	assert.Empty(t, reply.TXCode)
+
+	authCtx, err := client.cacheService.AuthContext.GetByID(t.Context(), reply.CredentialOffer.ID)
+	require.NoError(t, err)
+	assert.Empty(t, authCtx.TXCode)
+
+	grant, ok := reply.CredentialOffer.Grants[openid4vci.GrantTypePreAuthorizedCode].(openid4vci.GrantPreAuthorizedCode)
+	require.True(t, ok)
+	assert.Nil(t, grant.TXCode)
+}
+
+func TestDatastorePreAuthOffer_PINEnabled(t *testing.T) {
+	client, datastore := newPreAuthOfferTestClient(t)
+	client.cfg.APIGW.AuthProviders.PreAuth.EnablePIN = true
+
+	seedDoc(t, datastore, "SUNET", "pid", "doc-p2", []string{"person-1"}, map[string]any{"family_name": "Doe"})
+
+	reply, err := client.DatastorePreAuthOffer(t.Context(), &DatastorePreAuthOfferRequest{
+		AuthenticSource: "SUNET",
+		Scope:           "pid",
+		DocumentID:      "doc-p2",
+	})
+	require.NoError(t, err)
+
+	require.Len(t, reply.TXCode, preAuthPINLength)
+	for _, r := range reply.TXCode {
+		require.True(t, r >= '0' && r <= '9', "PIN must be numeric, got %q", reply.TXCode)
+	}
+
+	authCtx, err := client.cacheService.AuthContext.GetByID(t.Context(), reply.CredentialOffer.ID)
+	require.NoError(t, err)
+	assert.Equal(t, reply.TXCode, authCtx.TXCode)
+
+	grant, ok := reply.CredentialOffer.Grants[openid4vci.GrantTypePreAuthorizedCode].(openid4vci.GrantPreAuthorizedCode)
+	require.True(t, ok)
+	require.NotNil(t, grant.TXCode)
+	assert.Equal(t, "numeric", grant.TXCode.InputMode)
+	assert.Equal(t, preAuthPINLength, grant.TXCode.Length)
+}
+
+func TestDatastorePreAuthOffer_RejectsNonPreauthScope(t *testing.T) {
+	client, datastore := newPreAuthOfferTestClient(t)
+	client.cfg.APIGW.DataSources.Datastore.Scopes["diploma"] = model.DatastoreScope{AuthProvider: model.AuthProviderSAML}
+
+	seedDoc(t, datastore, "SUNET", "diploma", "doc-d1", []string{"person-1"}, map[string]any{"family_name": "Doe"})
+
+	reply, err := client.DatastorePreAuthOffer(t.Context(), &DatastorePreAuthOfferRequest{
+		AuthenticSource: "SUNET",
+		Scope:           "diploma",
+		DocumentID:      "doc-d1",
+	})
+	require.Error(t, err)
+	assert.Nil(t, reply)
+	assert.Contains(t, err.Error(), "not configured for pre-authorized issuance")
+	var helperErr *helpers.Error
+	require.ErrorAs(t, err, &helperErr)
+	assert.Equal(t, "invalid_scope", helperErr.Title)
+}
+
+func TestDatastorePreAuthOffer_RejectsUnknownScope(t *testing.T) {
+	client, _ := newPreAuthOfferTestClient(t)
+
+	reply, err := client.DatastorePreAuthOffer(t.Context(), &DatastorePreAuthOfferRequest{
+		AuthenticSource: "SUNET",
+		Scope:           "not-configured",
+		DocumentID:      "doc-x",
+	})
+	require.Error(t, err)
+	assert.Nil(t, reply)
+	assert.Contains(t, err.Error(), "not configured for pre-authorized issuance")
+	var helperErr *helpers.Error
+	require.ErrorAs(t, err, &helperErr)
+	assert.Equal(t, "invalid_scope", helperErr.Title)
+}
+
+func TestDatastorePreAuthOffer_ChecksDatastoreEntrySpecifically(t *testing.T) {
+	client, datastore := newPreAuthOfferTestClient(t)
+	// Datastore configures 'diploma' as SAML; another source (assertion) is
+	// preauth. The endpoint issues a datastore-backed offer, so it must reject
+	// based on the datastore entry alone.
+	client.cfg.APIGW.DataSources.Datastore.Scopes["diploma"] = model.DatastoreScope{AuthProvider: model.AuthProviderSAML}
+	client.cfg.APIGW.DataSources.Assertion.Scopes = map[string]model.AssertionScope{
+		"diploma": {AuthProvider: model.AuthProviderPreAuth},
+	}
+
+	seedDoc(t, datastore, "SUNET", "diploma", "doc-d2", []string{"person-1"}, map[string]any{"family_name": "Doe"})
+
+	reply, err := client.DatastorePreAuthOffer(t.Context(), &DatastorePreAuthOfferRequest{
+		AuthenticSource: "SUNET",
+		Scope:           "diploma",
+		DocumentID:      "doc-d2",
+	})
+	require.Error(t, err)
+	assert.Nil(t, reply)
+	var helperErr *helpers.Error
+	require.ErrorAs(t, err, &helperErr)
+	assert.Equal(t, "invalid_scope", helperErr.Title)
+}
+
+// --- allow_preauth_offer ---
+
+// preAuthOfferClientWithScopes is newPreAuthOfferTestClient with the
+// datastore scopes replaced, so a case can say exactly how the scope it
+// mints for is configured.
+func preAuthOfferClientWithScopes(t *testing.T, scopes map[string]model.DatastoreScope) (*Client, *memoryDatastoreStore) {
+	t.Helper()
+	client, datastore := newPreAuthOfferTestClient(t)
+	client.cfg.APIGW.DataSources.Datastore.Scopes = scopes
+	return client, datastore
+}
+
+// The gate this endpoint has always had. A login-gated scope is not
+// mintable as an offer, because that would hand out a credential whose
+// whole point is that it required a login.
+//
+// This is the case allow_preauth_offer makes configurable, so it is the
+// case that must keep failing when the flag is absent.
+func TestDatastorePreAuthOfferRefusesALoginGatedScopeWithoutTheFlag(t *testing.T) {
+	client, datastore := preAuthOfferClientWithScopes(t, map[string]model.DatastoreScope{
+		"diploma": {AuthProvider: model.AuthProviderOIDC},
+	})
+	seedDoc(t, datastore, "SUNET", "diploma", "doc-1", []string{"person-1"}, map[string]any{"given_name": "John"})
+
+	_, err := client.DatastorePreAuthOffer(t.Context(), &DatastorePreAuthOfferRequest{
+		AuthenticSource: "SUNET", Scope: "diploma", DocumentID: "doc-1",
+	})
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "allow_preauth_offer",
+		"the refusal must name the flag, or an operator cannot tell this apart from a missing scope")
+}
+
+// With the flag, the same scope is mintable - and the offer names the
+// BASE configuration id, which is the whole point: the twin scope existed
+// only to carry a second id for the same credential.
+func TestDatastorePreAuthOfferAcceptsAFlaggedScopeAndNamesTheBaseConfiguration(t *testing.T) {
+	client, datastore := preAuthOfferClientWithScopes(t, map[string]model.DatastoreScope{
+		"diploma": {AuthProvider: model.AuthProviderOIDC, AllowPreAuthOffer: true},
+	})
+	seedDoc(t, datastore, "SUNET", "diploma", "doc-1", []string{"person-1"}, map[string]any{"given_name": "John"})
+
+	reply, err := client.DatastorePreAuthOffer(t.Context(), &DatastorePreAuthOfferRequest{
+		AuthenticSource: "SUNET", Scope: "diploma", DocumentID: "doc-1",
+	})
+	require.NoError(t, err)
+	assert.Equal(t, []string{"diploma"}, reply.CredentialOffer.CredentialConfigurationIDs,
+		"the offer must name the base configuration, not a twin")
+	_, ok := reply.CredentialOffer.Grants[openid4vci.GrantTypePreAuthorizedCode]
+	assert.True(t, ok)
+}
+
+// A scope with no datastore entry at all is refused for a different
+// reason, and says so. Pinned because the flag added a second clause to
+// the same check, and one message covering both would leave an operator
+// guessing which of the two they have.
+func TestDatastorePreAuthOfferRefusesAnUnknownScopeByName(t *testing.T) {
+	client, datastore := preAuthOfferClientWithScopes(t, map[string]model.DatastoreScope{
+		"diploma": {AuthProvider: model.AuthProviderOIDC, AllowPreAuthOffer: true},
+	})
+	seedDoc(t, datastore, "SUNET", "no_such_scope", "doc-1", []string{"person-1"}, map[string]any{"given_name": "John"})
+
+	_, err := client.DatastorePreAuthOffer(t.Context(), &DatastorePreAuthOfferRequest{
+		AuthenticSource: "SUNET", Scope: "no_such_scope", DocumentID: "doc-1",
+	})
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "no datastore entry")
 }

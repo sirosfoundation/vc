@@ -1,11 +1,14 @@
 package configuration
 
 import (
+	"bufio"
+	"bytes"
 	"context"
 	"fmt"
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 
 	"github.com/SUNET/vc/pkg/openid4vp"
 
@@ -44,11 +47,19 @@ type PresentationRequestTemplate struct {
 	// Special value "*" means map all claims through unchanged
 	ClaimMappings map[string]string `yaml:"claim_mappings" json:"claim_mappings" validate:"required"`
 
-	// ClaimTransforms defines optional transformations for claims
-	ClaimTransforms map[string]ClaimTransform `yaml:"claim_transforms,omitempty" json:"claim_transforms,omitempty"`
+	// Enabled indicates whether this template is active. Absent means
+	// enabled, which is why it is a POINTER: with a plain bool,
+	// "enabled: false" and "no enabled key" are the same value, so
+	// loadTemplateFile's default-to-true could not tell them apart and
+	// forced every file-loaded template on (SUNET/vc#754). Use
+	// IsEnabled rather than reading this directly.
+	Enabled *bool `yaml:"enabled" json:"enabled"`
+}
 
-	// Enabled indicates whether this template is active
-	Enabled bool `yaml:"enabled" json:"enabled"`
+// IsEnabled reports whether this template should be used. A template that
+// says nothing is enabled; only an explicit "enabled: false" turns it off.
+func (t *PresentationRequestTemplate) IsEnabled() bool {
+	return t.Enabled == nil || *t.Enabled
 }
 
 // GetID returns the template ID (implements openid4vp.PresentationRequestTemplate)
@@ -71,20 +82,6 @@ func (t *PresentationRequestTemplate) GetClaimMappings() map[string]string {
 	return t.ClaimMappings
 }
 
-// GetClaimTransforms returns the claim transforms (for claims extraction)
-func (t *PresentationRequestTemplate) GetClaimTransforms() map[string]ClaimTransform {
-	return t.ClaimTransforms
-}
-
-// ClaimTransform defines how to transform a claim value
-type ClaimTransform struct {
-	// Type of transformation (e.g., "date_format", "uppercase", "concat")
-	Type string `yaml:"type" json:"type" validate:"required"`
-
-	// Parameters for the transformation (type-specific)
-	Params map[string]string `yaml:"params,omitempty" json:"params,omitempty"`
-}
-
 // PresentationRequestConfig holds all presentation request templates
 type PresentationRequestConfig struct {
 	// Templates is a list of all available presentation request templates
@@ -99,7 +96,7 @@ type PresentationRequestConfig struct {
 func (c *PresentationRequestConfig) GetEnabledTemplates() []*PresentationRequestTemplate {
 	enabled := make([]*PresentationRequestTemplate, 0, len(c.Templates))
 	for _, t := range c.Templates {
-		if t.Enabled {
+		if t.IsEnabled() {
 			enabled = append(enabled, t)
 		}
 	}
@@ -178,6 +175,13 @@ func LoadPresentationRequestsFromFile(ctx context.Context, filePath string) (*Pr
 		return nil, fmt.Errorf("failed to read file %s: %w", filePath, err)
 	}
 
+	// Mirror loadTemplateFile: reject configs that still carry removed
+	// transformation keys so this public single-file loader cannot silently
+	// drop them via yaml.v2's unknown-field tolerance.
+	if err := rejectRemovedTemplateKeys(filePath, fileBytes); err != nil {
+		return nil, err
+	}
+
 	var config PresentationRequestConfig
 	if err := yaml.Unmarshal(fileBytes, &config); err != nil {
 		return nil, fmt.Errorf("failed to unmarshal YAML: %w", err)
@@ -203,6 +207,18 @@ func loadTemplateFile(filePath string) ([]*PresentationRequestTemplate, error) {
 		return nil, fmt.Errorf("failed to read file: %w", err)
 	}
 
+	// Reject configs that still carry the removed presentation-request
+	// transformation keys. gopkg.in/yaml.v2 silently ignores unknown
+	// fields, so without this check an old template with
+	// claim_transforms: would be loaded and the configured
+	// transformations would silently stop taking effect. There is no
+	// equivalent downstream pipeline for this path (data_sources
+	// derivations never run in the verifier here), so reject rather
+	// than mis-apply.
+	if err := rejectRemovedTemplateKeys(filePath, fileBytes); err != nil {
+		return nil, err
+	}
+
 	// Try loading as a config with a "templates:" list first
 	var cfg PresentationRequestConfig
 	if err := yaml.Unmarshal(fileBytes, &cfg); err == nil && len(cfg.Templates) > 0 {
@@ -210,9 +226,6 @@ func loadTemplateFile(filePath string) ([]*PresentationRequestTemplate, error) {
 		for _, t := range cfg.Templates {
 			if t.ID != "" {
 				hasID = true
-			}
-			if !t.Enabled {
-				t.Enabled = true
 			}
 		}
 		if hasID {
@@ -227,11 +240,9 @@ func loadTemplateFile(filePath string) ([]*PresentationRequestTemplate, error) {
 		return nil, fmt.Errorf("failed to unmarshal YAML: %w", err)
 	}
 
-	// Set enabled to true by default if not specified
-	if !template.Enabled {
-		template.Enabled = true
-	}
-
+	// No defaulting here any more: Enabled is a pointer, so nil already
+	// means "not specified", and IsEnabled reads it that way. Writing true
+	// over it was what made "enabled: false" unusable in a file.
 	return []*PresentationRequestTemplate{&template}, nil
 }
 
@@ -245,6 +256,35 @@ func (c *PresentationRequestConfig) validateUniqueIDs() error {
 		seen[template.ID] = true
 	}
 	return nil
+}
+
+// removedTemplateKeys lists top-level/claim-level YAML keys whose
+// semantics no longer exist on a presentation-request template. Loading a
+// config that still carries one of them must fail loudly rather than
+// silently drop the field.
+var removedTemplateKeys = []string{
+	"claim_transforms",
+}
+
+// rejectRemovedTemplateKeys returns an error when the raw YAML contains a
+// removed top-level or in-template key. The scan is a line-oriented
+// best-effort check: it ignores lines inside # comments and only matches
+// the key when it appears as the first non-space token followed by ":".
+func rejectRemovedTemplateKeys(filePath string, data []byte) error {
+	scanner := bufio.NewScanner(bytes.NewReader(data))
+	for lineNo := 1; scanner.Scan(); lineNo++ {
+		line := scanner.Text()
+		trimmed := strings.TrimLeft(line, " \t-")
+		if trimmed == "" || strings.HasPrefix(trimmed, "#") {
+			continue
+		}
+		for _, key := range removedTemplateKeys {
+			if strings.HasPrefix(trimmed, key+":") {
+				return fmt.Errorf("presentation request %s line %d: field %q has been removed; migrate the normalisation into a data_sources derivation or drop the entry", filePath, lineNo, key)
+			}
+		}
+	}
+	return scanner.Err()
 }
 
 // validateNoDuplicateScopes checks that no scope appears in multiple templates
@@ -264,7 +304,7 @@ func (c *PresentationRequestConfig) validateNoDuplicateScopes() error {
 // GetTemplateByID returns a template by its ID
 func (c *PresentationRequestConfig) GetTemplateByID(id string) (*PresentationRequestTemplate, error) {
 	for _, template := range c.Templates {
-		if template.ID == id && template.Enabled {
+		if template.ID == id && template.IsEnabled() {
 			return template, nil
 		}
 	}
@@ -274,7 +314,7 @@ func (c *PresentationRequestConfig) GetTemplateByID(id string) (*PresentationReq
 // GetTemplateByScope returns the template that handles the given OIDC scope
 func (c *PresentationRequestConfig) GetTemplateByScope(scope string) (*PresentationRequestTemplate, error) {
 	for _, template := range c.Templates {
-		if !template.Enabled {
+		if !template.IsEnabled() {
 			continue
 		}
 		if slices.Contains(template.OIDCScopes, scope) {
@@ -306,7 +346,7 @@ func (c *PresentationRequestConfig) GetTemplateByScopes(scopes []string) (*Prese
 func (c *PresentationRequestConfig) ListEnabledTemplates() []*PresentationRequestTemplate {
 	enabled := make([]*PresentationRequestTemplate, 0)
 	for _, template := range c.Templates {
-		if template.Enabled {
+		if template.IsEnabled() {
 			enabled = append(enabled, template)
 		}
 	}

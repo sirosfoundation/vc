@@ -44,7 +44,6 @@ apigw:
   api_server:
     addr: :8080
   public_url: "https://issuer.example.org"
-  registry_public_url: "http://registry.vc.docker:8080"
   issuer_client:
     addr: issuer.vc.docker:8090
   registry_client:
@@ -68,7 +67,13 @@ apigw:
       scopes:
         ehic:
           auth_provider: oidc
+          authentic_source: "Skatteverket"
           auth_claims: ["given_name", "family_name", "birthdate"]
+        # "preauth" restricts issuance to pre-authorized credential offers
+        # (e.g. via POST /api/v1/datastore/preauth_offer). Wallet-initiated
+        # PAR requests for this scope are rejected with invalid_scope.
+        microcredential:
+          auth_provider: preauth
 
     # External API: credential data is fetched from a remote API at issuance time.
     # OIDC identifies the user; the remote API provides the credential data.
@@ -80,6 +85,10 @@ apigw:
 
   # ── Auth providers ───────────────────────────────────────────────
   auth_providers:
+    # preauth (data_sources scopes with auth_provider: preauth).
+    # Set enable_pin: true to require a PIN on pre-authorized credential offers.
+    #preauth:
+    #  enable_pin: true
     oidc:
       enable: true
       issuer_url: "https://accounts.google.com"
@@ -98,7 +107,9 @@ apigw:
       #   sub:                          # OIDC claim name
       #     claim: "subject_id"         # canonical claim name (if different)
       #     required: true
-      #     transform: "lowercase"
+      #
+      # For value transformations (e.g. lowercase), attach a derivations block
+      # to the target scope; see docs/CONFIGURATION.md § Derivation Primitives.
 
   # ── Delivery ─────────────────────────────────────────────────────
   delivery:
@@ -110,6 +121,13 @@ apigw:
           redirect_uri: "https://dev.wallet.sunet.se"
           scopes:
             - "pid"
+    credential_offers:
+      # Must be byte-identical to apigw.public_url.
+      issuer_url: "https://issuer.example.org"
+      wallets:
+        dev_wallet:
+          label: "Dev Wallet"
+          redirect_uri: "https://dev.wallet.sunet.se/credential-offer"
 
 # Common OIDC Providers Reference:
 # ------------------------------------------

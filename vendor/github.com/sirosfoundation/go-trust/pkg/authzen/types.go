@@ -55,7 +55,7 @@ type EvaluationRequest struct {
 	Subject  Subject                `json:"subject"`                                       // The name to be bound to the key
 	Resource Resource               `json:"resource"`                                      // The public key to be validated
 	Action   *Action                `json:"action,omitempty"`                              // Optional role constraint
-	Context  map[string]interface{} `json:"context,omitempty" swaggertype:"object,string"` // Optional context (MUST NOT be critical)
+	Context  map[string]interface{} `json:"context,omitempty" swaggertype:"object,string"` // Optional context (MUST NOT be critical). Recognised member: verifier_id_type narrows context.verifier_ids in the response to that one type
 }
 
 // EvaluationResponse represents the authorization decision response in the AuthZEN protocol.
@@ -78,6 +78,124 @@ type EvaluationResponseContext struct {
 	// For OpenID Federation: contains the Entity Configuration
 	// This field is set when trust_metadata is requested or for resolution-only requests.
 	TrustMetadata interface{} `json:"trust_metadata,omitempty" swaggertype:"object"` // DID Document or Entity Configuration
+	// DisplayName is a human-facing name for the subject, for consent UIs. It is
+	// the registry's own name for the entity when it has one, otherwise the
+	// normalized domain name of the subject's origin when one can be derived.
+	// Present only on positive decisions. Presentation only: never a trust
+	// input, and absence is not an error. The wallet's label chain is
+	// display_name, then client metadata's client_name, then the client_id's
+	// domain, then the raw client_id (demoted to a details view); a present
+	// display_name overrides the verifier's own label.
+	DisplayName string `json:"display_name,omitempty" example:"Acme Bank AB"`
+	// DisplayNameL10n carries the registry's names for the subject by language
+	// tag (lower-case BCP 47, e.g. "en", "sv"), for clients that pick a language
+	// of their own. DisplayName is the registry's preferred entry of the
+	// same name set (English when present); the member is absent when the name has no language-tagged source (for example the
+	// origin-domain fallback).
+	DisplayNameL10n map[string]string `json:"display_name_l10n,omitempty"`
+	// VerifierIDs lists verifier identifiers the PDP derived from authenticated
+	// material, for wallets that need a stable identifier string for the relying
+	// party (for example as input to a pseudonym function). It is present only
+	// when the policy enables it (constraints.return_verifier_ids), the decision
+	// is true, and the identifier was verified. Informational, never critical.
+	VerifierIDs []VerifierID `json:"verifier_ids,omitempty"` // Verified verifier identifiers
+	// TrustData reports how fresh the data behind the decision is, one entry
+	// per registry consulted. Callers that cache decisions use next_update as
+	// an upper bound on how long the answer can be kept. Absence of the member,
+	// or of next_update in an entry, means "unknown": the caller applies its own
+	// conservative cap.
+	TrustData []TrustData `json:"trust_data,omitempty"`
+}
+
+// TrustData describes the freshness of one registry's data.
+// @Description Freshness of the data one registry decided from
+type TrustData struct {
+	// Registry is the registry's configured name.
+	Registry string `json:"registry" example:"etsi"`
+	// AsOf is when the registry last loaded its data (RFC 3339, UTC). Omitted
+	// when the registry has not loaded data or has no such notion.
+	AsOf string `json:"as_of,omitempty" example:"2026-10-19T00:00:00Z"`
+	// NextUpdate is the earliest moment the source data is due to be replaced
+	// (RFC 3339, UTC), for example an ETSI TSL NextUpdate or a VICAL nextUpdate.
+	// Omitted when the registry has no such notion (static, whitelist).
+	NextUpdate string `json:"next_update,omitempty" example:"2026-10-26T00:00:00Z"`
+}
+
+// Verifier identifier types a PDP can return in EvaluationResponseContext.VerifierIDs.
+// Clients treat the type string as opaque; the PDP defines the exact form of each
+// value (see VerifierID).
+const (
+	// VerifierIDTypeSemantic is "semantic_id:" followed by the ETSI semantic
+	// identifier (EN 319 412-1 5.1.3) from the access certificate.
+	VerifierIDTypeSemantic = "semantic"
+	// VerifierIDTypeDNS (x509_san_dns) is the dNSName SAN value,
+	// in its ASCII (A-label) form, ASCII lower case, without a trailing dot.
+	// An internationalised name is its A-label (xn--...); a U-label is not converted.
+	VerifierIDTypeDNS = "x509_san_dns"
+	// VerifierIDTypeURI (x509_san_uri) is the uniformResourceIdentifier SAN
+	// value, byte-for-byte as bound.
+	VerifierIDTypeURI = "x509_san_uri"
+	// VerifierIDTypeDID is the full DID (without fragment) of a resolved DID
+	// document whose verification method matched the presented key.
+	VerifierIDTypeDID = "decentralized_identifier"
+	// VerifierIDTypeOIDFEntity is the OpenID Federation Entity ID (https URL),
+	// byte-for-byte as in the validated trust chain.
+	VerifierIDTypeOIDFEntity = "openid_federation"
+)
+
+// Basis values describe how a verifier identifier was verified.
+const (
+	VerifierIDBasisX5CChain        = "x5c-chain"
+	VerifierIDBasisClientIDBinding = "client-id-binding"
+	VerifierIDBasisDIDResolution   = "did-resolution"
+	VerifierIDBasisOIDFTrustChain  = "oidf-trust-chain"
+)
+
+// VerifierIDSemanticPrefix precedes the ETSI semantic identifier in a
+// "semantic" verifier identifier.
+const VerifierIDSemanticPrefix = "semantic_id:"
+
+// Request/context keys of the verifier_ids feature.
+const (
+	// VerifierIDHintContextKey is the optional request context member that
+	// narrows the response to one verifier identifier type.
+	VerifierIDHintContextKey = "verifier_id_type"
+	// VerifierIDsPolicyContextKey carries the policy's enabled types to the
+	// registries. Server-controlled: a client cannot set it.
+	VerifierIDsPolicyContextKey = "return_verifier_ids"
+)
+
+// SupportedVerifierIDTypes lists the verifier identifier types go-trust can derive.
+func SupportedVerifierIDTypes() []string {
+	return []string{
+		VerifierIDTypeSemantic,
+		VerifierIDTypeDNS,
+		VerifierIDTypeURI,
+		VerifierIDTypeDID,
+		VerifierIDTypeOIDFEntity,
+	}
+}
+
+// IsSupportedVerifierIDType reports whether t is a type go-trust can derive.
+func IsSupportedVerifierIDType(t string) bool {
+	for _, s := range SupportedVerifierIDTypes() {
+		if s == t {
+			return true
+		}
+	}
+	return false
+}
+
+// VerifierID is one verifier identifier in the evaluation response context.
+// @Description A verifier identifier derived by the PDP from authenticated material
+type VerifierID struct {
+	// Type is an opaque type string, for example "semantic" or "x509_san_dns".
+	Type string `json:"verifier_id_type" example:"semantic"`
+	// ID is the identifier in the canonical form defined for the type.
+	ID string `json:"verifier_id" example:"semantic_id:VATSE-556000000101"`
+	// Basis states how the value was verified, for example "x5c-chain",
+	// "client-id-binding", "did-resolution" or "oidf-trust-chain".
+	Basis string `json:"basis,omitempty" example:"x5c-chain"`
 }
 
 // Validate checks if the EvaluationRequest is compliant with the AuthZEN Trust Registry Profile.
@@ -111,9 +229,17 @@ func (r *EvaluationRequest) Validate() error {
 
 	// For full trust evaluation requests:
 
-	// Resource.type MUST be "jwk" or "x5c"
-	if r.Resource.Type != "jwk" && r.Resource.Type != "x5c" {
-		return fmt.Errorf("resource.type must be 'jwk' or 'x5c', got '%s'", r.Resource.Type)
+	// Resource.type MUST be "jwk", "x5c" or "kid".
+	//
+	// "jwk" and "x5c" carry key material. "kid" instead carries a key
+	// identifier, which is how a DID-based client_id names the verification
+	// method that signed a request rather than inlining a key the other side
+	// can already resolve. A registry answering a "kid" request can only
+	// establish that the named method exists in the subject's document, not
+	// compare key material, so the caller remains responsible for verifying
+	// the signature against the key it resolved.
+	if r.Resource.Type != "jwk" && r.Resource.Type != "x5c" && r.Resource.Type != "kid" {
+		return fmt.Errorf("resource.type must be 'jwk', 'x5c' or 'kid', got '%s'", r.Resource.Type)
 	}
 
 	// Resource.id MUST be present and MUST match subject.id

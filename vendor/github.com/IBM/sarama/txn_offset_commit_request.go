@@ -89,9 +89,12 @@ func (t *TxnOffsetCommitRequest) decode(pd packetDecoder, version int16) (err er
 	if err != nil {
 		return err
 	}
+	if n < 0 {
+		return errInvalidArrayLength
+	}
 
 	t.Topics = make(map[string][]*PartitionOffsetMetadata)
-	for i := 0; i < n; i++ {
+	for range n {
 		topic, err := pd.getString()
 		if err != nil {
 			return err
@@ -101,10 +104,13 @@ func (t *TxnOffsetCommitRequest) decode(pd packetDecoder, version int16) (err er
 		if err != nil {
 			return err
 		}
+		if m < 0 {
+			return errInvalidArrayLength
+		}
 
 		t.Topics[topic] = make([]*PartitionOffsetMetadata, m)
 
-		for j := 0; j < m; j++ {
+		for j := range m {
 			partitionOffsetMetadata := new(PartitionOffsetMetadata)
 			if err := partitionOffsetMetadata.decode(pd, version); err != nil {
 				return err
@@ -140,7 +146,7 @@ func (a *TxnOffsetCommitRequest) headerVersion() int16 {
 }
 
 func (a *TxnOffsetCommitRequest) isValidVersion() bool {
-	return a.Version >= 0 && a.Version <= 3
+	return a.Version >= 0 && a.Version <= 4
 }
 
 func (a *TxnOffsetCommitRequest) isFlexible() bool {
@@ -153,6 +159,8 @@ func (a *TxnOffsetCommitRequest) isFlexibleVersion(version int16) bool {
 
 func (a *TxnOffsetCommitRequest) requiredVersion() KafkaVersion {
 	switch a.Version {
+	case 4:
+		return V3_8_0_0
 	case 3:
 		return V2_5_0_0
 	case 2:

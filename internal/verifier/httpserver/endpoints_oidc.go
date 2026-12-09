@@ -5,6 +5,7 @@ import (
 	"errors"
 	"html/template"
 	"net/http"
+	"net/url"
 	"strings"
 
 	"github.com/SUNET/vc/internal/verifier/apiv1"
@@ -69,20 +70,24 @@ func (s *Service) endpointAuthorize(ctx context.Context, c *gin.Context) (any, e
 		span.SetStatus(codes.Error, err.Error())
 		s.log.Error(err, "Authorization failed")
 
-		// Return error to redirect_uri if possible
-		if request.RedirectURI != "" && request.State != "" {
+		// Only redirect once the redirect_uri was matched to the client.
+		if request.RedirectURI != "" && request.State != "" && !errors.Is(err, apiv1.ErrUntrustedRedirect) {
 			// Use the actual OAuth error code if available
 			errorCode := "server_error"
-			var oauthErr *apiv1.OAuthError
-			if errors.As(err, &oauthErr) {
+			if oauthErr, ok := errors.AsType[*apiv1.OAuthError](err); ok {
 				errorCode = oauthErr.ErrorCode
 			}
-			errorURL := request.RedirectURI + "?error=" + errorCode + "&state=" + request.State
-			c.Redirect(http.StatusFound, errorURL)
-			return nil, nil
+			if errorURL, parseErr := url.Parse(request.RedirectURI); parseErr == nil {
+				q := errorURL.Query()
+				q.Set("error", errorCode)
+				q.Set("state", request.State)
+				errorURL.RawQuery = q.Encode()
+				c.Redirect(http.StatusFound, errorURL.String())
+				return nil, nil
+			}
 		}
 
-		c.AbortWithStatus(http.StatusInternalServerError)
+		c.AbortWithStatus(apiv1.GetHTTPStatus(err))
 		return nil, nil
 	}
 
@@ -94,16 +99,15 @@ func (s *Service) endpointAuthorize(ctx context.Context, c *gin.Context) (any, e
 		"PollURL":          response.PollURL,
 		"WalletLinks":      response.WalletLinks,
 		"PreferredFormats": response.PreferredFormats,
-		"UseJAR":           response.UseJAR,
 		"ResponseMode":     response.ResponseMode,
 		"Title":            response.Title,
 		"Subtitle":         response.Subtitle,
 		"PrimaryColor":     response.PrimaryColor,
 		"SecondaryColor":   response.SecondaryColor,
 		"Theme":            response.Theme,
-		"CustomCSS":        response.CustomCSS,
 		"CSSFile":          response.CSSFile,
 		"LogoURL":          response.LogoURL,
+		"RedirectURI":      request.RedirectURI,
 		"Config": gin.H{
 			"DigitalCredentials": gin.H{
 				"Enable":          s.cfg.Verifier.DigitalCredentials.Enable,

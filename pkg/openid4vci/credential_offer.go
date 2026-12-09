@@ -4,12 +4,12 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/url"
 	"time"
 
 	vccrypto "github.com/SUNET/vc/pkg/crypto"
-	"github.com/google/uuid"
 	"github.com/skip2/go-qrcode"
 )
 
@@ -40,13 +40,19 @@ func (c *CredentialOfferParameters) Marshal() ([]byte, error) {
 
 // GrantAuthorizationCode authorization code grant
 type GrantAuthorizationCode struct {
-	IssuerState         string `json:"issuer_state" bson:"issuer_state"`
-	AuthorizationServer string `json:"authorization,omitempty" bson:"authorization_server,omitempty"`
+	IssuerState string `json:"issuer_state" bson:"issuer_state"`
+	// AuthorizationServer is "authorization_server", not "authorization":
+	// OpenID4VCI 1.0 §4.1.1 names it the same in both grants, and the
+	// pre-authorized one below already spelled it correctly. Under the old
+	// spelling this member was written and read under a name no other
+	// implementation uses, so an offer naming a particular Authorization
+	// Server was silently ignored by every wallet including ours.
+	AuthorizationServer string `json:"authorization_server,omitempty" bson:"authorization_server,omitempty"`
 }
 
 // GrantPreAuthorizedCode authorization code grant
 type GrantPreAuthorizedCode struct {
-	PreAuthorizedCode   string `json:"pre-authorized_code" bson:"pre-authorized_code" validate:"required"`
+	PreAuthorizedCode   string  `json:"pre-authorized_code" bson:"pre-authorized_code" validate:"required"`
 	TXCode              *TXCode `json:"tx_code,omitempty" bson:"tx_code,omitempty"`
 	AuthorizationServer string  `json:"authorization_server,omitempty" bson:"authorization_server,omitempty"`
 }
@@ -186,13 +192,33 @@ func (c *CredentialOffer) QR(recoveryLevel, size int, walletURL string) (*QR, er
 }
 
 // CredentialOfferURI https://openid.net/specs/openid-4-verifiable-credential-issuance-1_0.html#name-sending-credential-offer-by-uri
-func (c *CredentialOfferParameters) CredentialOfferURI() (CredentialOfferURI, error) {
-	u, err := url.Parse(c.CredentialIssuer)
+//
+// offerUUID is the id the offer is (or will be) stored under, and is chosen
+// by the caller rather than generated here: how it is derived is a policy
+// decision that differs per offer kind. An offer carrying a one-time
+// pre-authorized code needs a fresh, unguessable id; an offer that carries no
+// secret at all (an authorization_code grant with no issuer_state, which is
+// what the issuer UI produces) can safely be content-addressed so that the
+// same offer maps to the same stored document. Pass uuid.NewString() for the
+// former.
+// baseURL is the public origin of the service that actually serves
+// GET /credential-offer/{offerUUID}. It is deliberately NOT derived from
+// CredentialIssuer: that field is the issuer IDENTIFIER, and OpenID4VCI 1.0
+// does not require the offer to be retrievable from it. A deployment whose
+// issuer identifier differs from the origin its API gateway answers on is
+// perfectly legal, and building the retrieval URL from the identifier would
+// hand out a credential_offer_uri that 404s.
+func (c *CredentialOfferParameters) CredentialOfferURI(baseURL, offerUUID string) (CredentialOfferURI, error) {
+	if baseURL == "" || offerUUID == "" {
+		return "", errors.New("credential offer URI: base URL and offer UUID are required")
+	}
+
+	u, err := url.Parse(baseURL)
 	if err != nil {
 		return "", err
 	}
 
-	q := u.JoinPath("credential-offer", uuid.NewString())
+	q := u.JoinPath("credential-offer", offerUUID)
 
 	return CredentialOfferURI(q.String()), nil
 }
@@ -291,12 +317,10 @@ func NewCredentialOffer(issuerURL, credentialConfigID, grantType string) (*Crede
 	}
 
 	return &CredentialOfferResult{
-		CredentialOfferParameters: CredentialOfferParameters{
-			CredentialIssuer:           issuerURL,
-			CredentialConfigurationIDs: []string{credentialConfigID},
-			Grants: map[string]any{
-				grantType: grant,
-			},
+		CredentialIssuer:           issuerURL,
+		CredentialConfigurationIDs: []string{credentialConfigID},
+		Grants: map[string]any{
+			grantType: grant,
 		},
 		ID: token,
 	}, nil

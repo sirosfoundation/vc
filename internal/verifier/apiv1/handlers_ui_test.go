@@ -6,6 +6,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/SUNET/vc/pkg/mdoc"
 	"github.com/SUNET/vc/pkg/model"
 	"github.com/SUNET/vc/pkg/openid4vp"
 	"github.com/SUNET/vc/pkg/sdjwtvc"
@@ -22,11 +23,13 @@ func TestUIMetadata(t *testing.T) {
 		name              string
 		credentials       map[string]*model.CredentialMetadata
 		supportedWallets  map[string]string
+		dcAPIEnabled      bool
 		expectCredentials int
 		expectWallets     int
 	}{
 		{
-			name: "with credentials and wallets",
+			name:         "with credentials and wallets",
+			dcAPIEnabled: true,
 			credentials: map[string]*model.CredentialMetadata{
 				"pid": {
 					VCTMFilePath: "/path/to/vctm",
@@ -55,7 +58,8 @@ func TestUIMetadata(t *testing.T) {
 			expectWallets:     0,
 		},
 		{
-			name: "credentials only",
+			name:         "credentials only",
+			dcAPIEnabled: true,
 			credentials: map[string]*model.CredentialMetadata{
 				"ehic": {
 					VCTM: &sdjwtvc.VCTM{VCT: "urn:eudi:ehic:1"},
@@ -74,11 +78,12 @@ func TestUIMetadata(t *testing.T) {
 					CredentialMetadata: tt.credentials,
 				},
 				Verifier: &model.Verifier{
-					SupportedWallets: tt.supportedWallets,
+					SupportedWallets:   tt.supportedWallets,
+					DigitalCredentials: model.DigitalCredentialsConfig{Enable: tt.dcAPIEnabled},
 				},
 			}
 
-			client, _ := CreateTestClientWithMock(cfg)
+			client, _ := CreateTestClientWithMock(t, cfg)
 			// Override cfg with our test config
 			client.cfg = cfg
 
@@ -87,14 +92,19 @@ func TestUIMetadata(t *testing.T) {
 			assert.NoError(t, err)
 			require.NotNil(t, reply)
 
+			assert.Equal(t, tt.dcAPIEnabled, reply.DCAPIEnabled, "DCAPIEnabled should mirror verifier.digital_credentials.enable")
+
 			if tt.expectCredentials == 0 {
 				assert.Len(t, reply.Credentials, 0)
 			} else {
 				assert.Len(t, reply.Credentials, tt.expectCredentials)
 				for scope, cred := range reply.Credentials {
 					srcCred := tt.credentials[scope]
-					if srcCred != nil && srcCred.VCTM != nil {
-						assert.Equal(t, srcCred.VCTM.VCT, cred.VCT, "VCT should be populated from VCTM")
+					if srcCred != nil {
+						assert.Equal(t, srcCred.Format, cred.Format, "Format should be populated from credential metadata")
+						if srcCred.VCTM != nil {
+							assert.Equal(t, srcCred.VCTM.VCT, cred.VCT, "VCT should be populated from VCTM")
+						}
 					}
 				}
 			}
@@ -106,6 +116,60 @@ func TestUIMetadata(t *testing.T) {
 			}
 		})
 	}
+}
+
+// TestUIMetadata_MsoMdocScope verifies that mso_mdoc scopes (which have no
+// VCTM) still surface a usable VCT (the doctype) and non-empty Attributes,
+// derived from the loaded MDDL schema rather than being left empty.
+func TestUIMetadata_MsoMdocScope(t *testing.T) {
+	ctx := t.Context()
+
+	schema := &mdoc.MDDLSchema{
+		Format:  "mso_mdoc",
+		DocType: "org.iso.18013.5.1.mDL",
+		Claims: map[string]mdoc.NamespaceClaims{
+			"org.iso.18013.5.1": {
+				"family_name": {Mandatory: true, ValueType: "tstr"},
+			},
+		},
+	}
+
+	cfg := &model.Cfg{
+		Common: &model.Common{
+			CredentialMetadata: map[string]*model.CredentialMetadata{
+				"mdl": {
+					Format:     "mso_mdoc",
+					MDDL:       schema,
+					Attributes: schema.Attributes(),
+				},
+			},
+		},
+		Verifier: &model.Verifier{},
+	}
+
+	client, _ := CreateTestClientWithMock(t, cfg)
+	client.cfg = cfg
+
+	reply, err := client.UIMetadata(ctx)
+	require.NoError(t, err)
+	require.NotNil(t, reply)
+
+	info, ok := reply.Credentials["mdl"]
+	require.True(t, ok, "mdl scope should be present")
+	assert.Equal(t, "org.iso.18013.5.1.mDL", info.VCT, "VCT should fall back to the MDDL doctype")
+	assert.NotEmpty(t, info.Attributes, "Attributes should be derived from the MDDL schema, not left empty")
+	assert.Empty(t, info.VCTValues,
+		"mso_mdoc has no vct - DCQL constrains it with doctype_value instead")
+
+	// The field must be OMITTED, not serialized as null. Either form would
+	// parse - the UI's schema declares vct_values as nullish and falls back
+	// to [vct] for both absent and null - so this asserts wire-format
+	// cleanliness: an mdoc credential is identified by doctype, and has no
+	// business emitting a vct_values key at all.
+	encoded, err := json.Marshal(info)
+	require.NoError(t, err)
+	assert.NotContains(t, string(encoded), "vct_values",
+		"vct_values must be omitted entirely for mso_mdoc, not emitted as null")
 }
 
 // TestUIMetadataPresetValidationsPerScope verifies that validations are attached
@@ -140,8 +204,8 @@ func TestUIMetadataPresetValidationsPerScope(t *testing.T) {
 			},
 		},
 		Verifier: &model.Verifier{
-			Presets: map[string]model.VerificationPreset{
-				"PID Age Over 18": {
+			Presets: map[string]model.PresetDefinition{
+				"PID Age Over 18": {Credentials: model.VerificationPreset{
 					"pid": &model.VerificationPresetScope{
 						Claims: []model.VerificationPresetClaim{
 							{Path: []string{"birthdate"}},
@@ -150,8 +214,8 @@ func TestUIMetadataPresetValidationsPerScope(t *testing.T) {
 							{Rule: "age_over", Path: []string{"birthdate"}, Value: 18},
 						},
 					},
-				},
-				"PID + EHIC": {
+				}},
+				"PID + EHIC": {Credentials: model.VerificationPreset{
 					"pid": &model.VerificationPresetScope{
 						ExcludeClaims: []model.VerificationPresetClaim{
 							{Path: []string{"family_name"}},
@@ -161,12 +225,12 @@ func TestUIMetadataPresetValidationsPerScope(t *testing.T) {
 						},
 					},
 					"ehic": nil, // no overrides, no validations
-				},
+				}},
 			},
 		},
 	}
 
-	client, _ := CreateTestClientWithMock(cfg)
+	client, _ := CreateTestClientWithMock(t, cfg)
 	client.cfg = cfg
 
 	reply, err := client.UIMetadata(ctx)
@@ -264,21 +328,21 @@ func TestUIMetadataPresetFormatFromMetadata(t *testing.T) {
 		Common: &model.Common{
 			CredentialMetadata: map[string]*model.CredentialMetadata{
 				"pid": {
-					Format: openid4vp.FormatSDJWTVC, // already normalized by LoadVCTMetadata
+					Format: openid4vp.FormatSDJWTVC, // already normalized by LoadCredentialSchema
 					VCTM:   &sdjwtvc.VCTM{VCT: "urn:eudi:pid:1"},
 				},
 			},
 		},
 		Verifier: &model.Verifier{
-			Presets: map[string]model.VerificationPreset{
-				"PID": {
+			Presets: map[string]model.PresetDefinition{
+				"PID": {Credentials: model.VerificationPreset{
 					"pid": nil,
-				},
+				}},
 			},
 		},
 	}
 
-	client, _ := CreateTestClientWithMock(cfg)
+	client, _ := CreateTestClientWithMock(t, cfg)
 	client.cfg = cfg
 
 	reply, err := client.UIMetadata(ctx)
@@ -291,16 +355,52 @@ func TestUIMetadataPresetFormatFromMetadata(t *testing.T) {
 	assert.Equal(t, openid4vp.FormatSDJWTVC, preset.Credentials[0].Format)
 }
 
+// TestUIMetadataCredentialFormatFromMetadata verifies that each credential
+// advertised to the UI carries the format from credential_metadata, so custom
+// presentation requests can use the correct DCQL format (e.g. mso_mdoc).
+func TestUIMetadataCredentialFormatFromMetadata(t *testing.T) {
+	ctx := t.Context()
+
+	cfg := &model.Cfg{
+		Common: &model.Common{
+			CredentialMetadata: map[string]*model.CredentialMetadata{
+				"pid": {
+					Format: openid4vp.FormatSDJWTVC,
+					VCTM:   &sdjwtvc.VCTM{VCT: "urn:eudi:pid:1"},
+				},
+				"mdl": {
+					// An mdoc names itself by doctype; a VCTM-only mdoc scope
+					// has no constraint the UI can offer.
+					Format:  openid4vp.FormatMsoMdoc,
+					Doctype: "org.iso.18013.5.1.mDL",
+				},
+			},
+		},
+		Verifier: &model.Verifier{},
+	}
+
+	client, _ := CreateTestClientWithMock(t, cfg)
+	client.cfg = cfg
+
+	reply, err := client.UIMetadata(ctx)
+	require.NoError(t, err)
+	require.NotNil(t, reply)
+
+	require.Len(t, reply.Credentials, 2)
+	assert.Equal(t, openid4vp.FormatSDJWTVC, reply.Credentials["pid"].Format)
+	assert.Equal(t, openid4vp.FormatMsoMdoc, reply.Credentials["mdl"].Format)
+}
+
 // TestAugmentDCQLFromVCTM_ArraySelectiveDisclosure verifies that augmentDCQLFromVCTM
 // removes the parent path when an array-element path (with null) is also present,
 // so the wallet discloses individual array elements instead of only the opaque parent.
 func TestAugmentDCQLFromVCTM_ArraySelectiveDisclosure(t *testing.T) {
 	tests := []struct {
-		name           string
-		vctmClaims     []sdjwtvc.Claim
-		inputClaims    []openid4vp.ClaimQuery
-		expectedPaths  [][]*string
-		removedPaths   [][]*string
+		name          string
+		vctmClaims    []sdjwtvc.Claim
+		inputClaims   []openid4vp.ClaimQuery
+		expectedPaths [][]*string
+		removedPaths  [][]*string
 	}{
 		{
 			name: "parent removed when array-element path present",
@@ -364,6 +464,54 @@ func TestAugmentDCQLFromVCTM_ArraySelectiveDisclosure(t *testing.T) {
 			},
 		},
 		{
+			name: "parent kept when children are only disclosed with it",
+			vctmClaims: []sdjwtvc.Claim{
+				{Path: []*string{new("awardingBody")}, SD: "always"},
+				{Path: []*string{new("awardingBody"), new("legalName")}, SD: "never", Mandatory: true},
+				{Path: []*string{new("awardingBody"), new("legalIdentifier")}, SD: "never"},
+				{Path: []*string{new("learningOutcomes")}, SD: "always"},
+				{Path: []*string{new("learningOutcomes"), nil, new("title")}, SD: "never"},
+			},
+			inputClaims: []openid4vp.ClaimQuery{
+				{Path: []*string{new("awardingBody")}},
+				{Path: []*string{new("learningOutcomes")}},
+			},
+			expectedPaths: [][]*string{
+				{new("awardingBody")},
+				{new("learningOutcomes")},
+			},
+		},
+		{
+			name: "mixed object: parent kept and separately disclosed child added",
+			vctmClaims: []sdjwtvc.Claim{
+				{Path: []*string{new("address")}, SD: "always"},
+				{Path: []*string{new("address"), new("street")}, SD: "never"},
+				{Path: []*string{new("address"), new("city")}, SD: "always"},
+			},
+			inputClaims: []openid4vp.ClaimQuery{
+				{Path: []*string{new("address")}},
+			},
+			expectedPaths: [][]*string{
+				{new("address")},
+				{new("address"), new("city")},
+			},
+		},
+		{
+			name: "mixed array: parent kept and separately disclosed element field added",
+			vctmClaims: []sdjwtvc.Claim{
+				{Path: []*string{new("degrees")}, SD: "always"},
+				{Path: []*string{new("degrees"), nil, new("type")}, SD: "never"},
+				{Path: []*string{new("degrees"), nil, new("date")}, SD: "always"},
+			},
+			inputClaims: []openid4vp.ClaimQuery{
+				{Path: []*string{new("degrees")}},
+			},
+			expectedPaths: [][]*string{
+				{new("degrees")},
+				{new("degrees"), nil, new("date")},
+			},
+		},
+		{
 			name: "mixed: array and simple claims coexist",
 			vctmClaims: []sdjwtvc.Claim{
 				{Path: []*string{new("given_name")}},
@@ -401,7 +549,7 @@ func TestAugmentDCQLFromVCTM_ArraySelectiveDisclosure(t *testing.T) {
 				Verifier: &model.Verifier{},
 			}
 
-			client, _ := CreateTestClientWithMock(cfg)
+			client, _ := CreateTestClientWithMock(t, cfg)
 			client.cfg = cfg
 
 			dcql := &openid4vp.DCQL{
@@ -636,7 +784,7 @@ func TestAugmentDCQLFromVCTM_ComplexCredential(t *testing.T) {
 		inputClaims      []openid4vp.ClaimQuery
 		expectedPaths    [][]*string
 		expectedDCQLJSON []string // expected JSON for each claim after marshal
-		expectedValues   []any   // expected resolved values from the credential
+		expectedValues   []any    // expected resolved values from the credential
 	}{
 		{
 			name: "array of objects element field: degrees null type",
@@ -772,7 +920,7 @@ func TestAugmentDCQLFromVCTM_ComplexCredential(t *testing.T) {
 				Verifier: &model.Verifier{},
 			}
 
-			client, _ := CreateTestClientWithMock(cfg)
+			client, _ := CreateTestClientWithMock(t, cfg)
 			client.cfg = cfg
 
 			dcql := &openid4vp.DCQL{
@@ -845,4 +993,512 @@ func applyPerScopeValidations(scopes []string, validations map[string][]openid4v
 		}
 	}
 	return nil
+}
+
+// TestUIMetadataAdvertisesCanonicalVCT pins the UI to advertising the
+// single canonical vct per VCTM in reply.Credentials[].VCTValues and every
+// preset's Meta.VCTValues. ResolveVCTUrls yields exactly one vct per VCTM
+// (preserved verbatim from the file for external scopes and for local
+// scopes whose file declares one, back-filled from the hosting URL only
+// when a local file left it empty), so the DCQL vct_values list carries at
+// most one value and reply.Credentials[].VCT names that same identifier --
+// the value the credential body carries, the metadata advertises, and a
+// wallet stores as the credential's type tag.
+func TestUIMetadataAdvertisesCanonicalVCT(t *testing.T) {
+	ctx := t.Context()
+
+	cfg := &model.Cfg{
+		Common: &model.Common{
+			CredentialMetadata: map[string]*model.CredentialMetadata{
+				// External vctm_url: ResolveVCTUrls preserves VCTM.VCT
+				// verbatim (the URN); VCTURL is set to vctm_url but does
+				// not leak into vct_values.
+				"pid": {
+					Format:  "dc+sd-jwt",
+					VCTMUrl: "https://registry.example/pid.vctm.json",
+					VCTM:    &sdjwtvc.VCTM{VCT: "urn:eudi:pid:1"},
+				},
+				// Local file with an explicit URN: ResolveVCTUrls keeps the
+				// URN as vct even though the file is hosted by apigw.
+				"eudi_pid": {
+					Format:       "dc+sd-jwt",
+					VCTMFilePath: "/path/to/eudi_pid",
+					VCTM:         &sdjwtvc.VCTM{VCT: "urn:eudi:pid:de:1"},
+				},
+				// Local file with no vct: ResolveVCTUrls back-fills VCTM.VCT
+				// from the hosting URL, so vct and vct_values match.
+				"novct": {
+					Format:       "dc+sd-jwt",
+					VCTMFilePath: "/path/to/novct",
+					VCTM:         &sdjwtvc.VCTM{VCT: ""},
+				},
+			},
+		},
+		Verifier: &model.Verifier{
+			Presets: map[string]model.PresetDefinition{
+				"PID":     {Credentials: model.VerificationPreset{"pid": nil}},
+				"EUDIPID": {Credentials: model.VerificationPreset{"eudi_pid": nil}},
+				"NOVCT":   {Credentials: model.VerificationPreset{"novct": nil}},
+			},
+		},
+	}
+
+	require.NoError(t, cfg.ResolveVCTUrls("https://apigw.example"))
+	require.Equal(t, "https://apigw.example/type-metadata/novct",
+		cfg.Common.CredentialMetadata["novct"].GetVCTM().VCT,
+		"precondition: ResolveVCTUrls back-fills a local file's empty vct from the hosting URL")
+	require.Equal(t, "urn:eudi:pid:de:1",
+		cfg.Common.CredentialMetadata["eudi_pid"].GetVCTM().VCT,
+		"precondition: ResolveVCTUrls preserves a local file's explicit URN vct")
+	require.Equal(t, "urn:eudi:pid:1",
+		cfg.Common.CredentialMetadata["pid"].GetVCTM().VCT,
+		"precondition: ResolveVCTUrls preserves an external VCTM's vct verbatim")
+
+	client, _ := CreateTestClientWithMock(t, cfg)
+	client.cfg = cfg
+
+	reply, err := client.UIMetadata(ctx)
+	require.NoError(t, err)
+	require.NotNil(t, reply)
+
+	t.Run("external scope advertises the file's own vct", func(t *testing.T) {
+		assert.Equal(t, "urn:eudi:pid:1", reply.Credentials["pid"].VCT)
+		assert.Equal(t, []string{"urn:eudi:pid:1"}, reply.Credentials["pid"].VCTValues)
+	})
+
+	t.Run("local scope with an explicit URN keeps the URN", func(t *testing.T) {
+		assert.Equal(t, "urn:eudi:pid:de:1", reply.Credentials["eudi_pid"].VCT)
+		assert.Equal(t, []string{"urn:eudi:pid:de:1"}, reply.Credentials["eudi_pid"].VCTValues)
+	})
+
+	t.Run("local scope without a file vct advertises the hosting URL", func(t *testing.T) {
+		assert.Equal(t, "https://apigw.example/type-metadata/novct", reply.Credentials["novct"].VCT)
+		assert.Equal(t, []string{"https://apigw.example/type-metadata/novct"}, reply.Credentials["novct"].VCTValues)
+	})
+
+	t.Run("preset vct_values for an external scope carry the file's vct", func(t *testing.T) {
+		preset := reply.Presets["PID"]
+		require.NotNil(t, preset)
+		require.Len(t, preset.Credentials, 1)
+		assert.Equal(t, []string{"urn:eudi:pid:1"}, preset.Credentials[0].Meta.VCTValues)
+	})
+
+	t.Run("preset vct_values for a local URN scope carry the URN", func(t *testing.T) {
+		preset := reply.Presets["EUDIPID"]
+		require.NotNil(t, preset)
+		require.Len(t, preset.Credentials, 1)
+		assert.Equal(t, []string{"urn:eudi:pid:de:1"}, preset.Credentials[0].Meta.VCTValues)
+	})
+
+	t.Run("preset vct_values for a back-filled local scope carry the hosting URL", func(t *testing.T) {
+		preset := reply.Presets["NOVCT"]
+		require.NotNil(t, preset)
+		require.Len(t, preset.Credentials, 1)
+		assert.Equal(t, []string{"https://apigw.example/type-metadata/novct"}, preset.Credentials[0].Meta.VCTValues)
+	})
+}
+
+// TestUIMetadataPresetMsoMdocUsesDoctypeValue pins the DCQL type constraint a
+// preset emits per format. An mso_mdoc credential has no vct at all, so
+// OpenID4VP 1.0 6.4.1 constrains it with doctype_value; a preset that sends an
+// empty vct_values and no doctype matches nothing in any wallet.
+func TestUIMetadataPresetMsoMdocUsesDoctypeValue(t *testing.T) {
+	ctx := t.Context()
+
+	schema := &mdoc.MDDLSchema{
+		Format:  "mso_mdoc",
+		DocType: "org.iso.18013.5.1.mDL",
+		Claims: map[string]mdoc.NamespaceClaims{
+			"org.iso.18013.5.1": {
+				"family_name": {Mandatory: true, ValueType: "tstr"},
+			},
+		},
+	}
+
+	cfg := &model.Cfg{
+		Common: &model.Common{
+			CredentialMetadata: map[string]*model.CredentialMetadata{
+				"mdl": {
+					Format:     "mso_mdoc",
+					MDDL:       schema,
+					Attributes: schema.Attributes(),
+				},
+				"pid": {
+					Format:       "dc+sd-jwt",
+					VCTMFilePath: "/path/to/vctm",
+					VCTURL:       "https://apigw.example/type-metadata/pid",
+					VCTM:         &sdjwtvc.VCTM{VCT: "urn:eudi:pid:1"},
+				},
+			},
+		},
+		Verifier: &model.Verifier{
+			Presets: map[string]model.PresetDefinition{
+				"MDL": {Credentials: model.VerificationPreset{"mdl": nil}},
+				"PID": {Credentials: model.VerificationPreset{"pid": nil}},
+			},
+		},
+	}
+
+	client, _ := CreateTestClientWithMock(t, cfg)
+	client.cfg = cfg
+
+	reply, err := client.UIMetadata(ctx)
+	require.NoError(t, err)
+	require.NotNil(t, reply)
+
+	t.Run("mdoc preset constrains by doctype_value", func(t *testing.T) {
+		preset := reply.Presets["MDL"]
+		require.NotNil(t, preset)
+		require.Len(t, preset.Credentials, 1)
+		meta := preset.Credentials[0].Meta
+		assert.Equal(t, "org.iso.18013.5.1.mDL", meta.DoctypeValue,
+			"mso_mdoc has no vct - DCQL constrains it by doctype (OpenID4VP 1.0 6.4.1)")
+		assert.Empty(t, meta.VCTValues,
+			"sending vct_values for an mdoc credential matches nothing; it must be omitted")
+	})
+
+	t.Run("sd-jwt preset still constrains by vct_values", func(t *testing.T) {
+		preset := reply.Presets["PID"]
+		require.NotNil(t, preset)
+		require.Len(t, preset.Credentials, 1)
+		meta := preset.Credentials[0].Meta
+		assert.NotEmpty(t, meta.VCTValues, "sd-jwt credentials are still matched by vct")
+		assert.Empty(t, meta.DoctypeValue,
+			"doctype_value is meaningless for sd-jwt and must not be sent")
+	})
+}
+
+// TestUIMetadata_DCAPIAutoAttempt pins the auto_attempt gate onto the wire.
+//
+// The field is a *bool defaulting to true, so an operator who never sets it
+// must still get the existing unprompted behaviour, and one who sets false
+// must actually see it reach the UI. Both directions matter: a default that
+// silently became false would disable the native DC API path for every
+// existing deployment, and a false that never propagated would leave the
+// knob doing nothing.
+func TestUIMetadata_DCAPIAutoAttempt(t *testing.T) {
+	ctx := t.Context()
+
+	tests := []struct {
+		name        string
+		autoAttempt *bool
+		want        bool
+	}{
+		{name: "unset defaults to true", autoAttempt: nil, want: true},
+		{name: "explicit true", autoAttempt: new(true), want: true},
+		{name: "explicit false propagates", autoAttempt: new(false), want: false},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			cfg := &model.Cfg{
+				Common: &model.Common{},
+				Verifier: &model.Verifier{
+					DigitalCredentials: model.DigitalCredentialsConfig{
+						Enable:      true,
+						AutoAttempt: tt.autoAttempt,
+					},
+				},
+			}
+
+			client, _ := CreateTestClientWithMock(t, cfg)
+			client.cfg = cfg
+
+			reply, err := client.UIMetadata(ctx)
+			assert.NoError(t, err)
+			require.NotNil(t, reply)
+
+			assert.Equal(t, tt.want, reply.DCAPIAutoAttempt,
+				"DCAPIAutoAttempt should mirror verifier.digital_credentials.auto_attempt")
+		})
+	}
+}
+
+// TestUIMetadataPresetCategoryOrder pins the ordering contract
+// PresetCategoryOrder documents: category display order is derived from
+// each category's lowest PresetDefinition.Order (ties broken alphabetically
+// by category name), independent of the categories' own alphabetical names
+// and independent of Go's alphabetical JSON map-key serialization of
+// Presets itself - a category named "Z" with Order 0 must still sort before
+// a category named "A" with Order 5.
+func TestUIMetadataPresetCategoryOrder(t *testing.T) {
+	ctx := t.Context()
+
+	cfg := &model.Cfg{
+		Common: &model.Common{
+			CredentialMetadata: map[string]*model.CredentialMetadata{
+				"pid":  {Format: "dc+sd-jwt", VCTM: &sdjwtvc.VCTM{VCT: "urn:eudi:pid:1"}},
+				"ehic": {Format: "dc+sd-jwt", VCTM: &sdjwtvc.VCTM{VCT: "urn:eudi:ehic:1"}},
+				"mdl":  {Format: "mso_mdoc", MDDL: &mdoc.MDDLSchema{DocType: "org.iso.18013.5.1.mDL"}},
+			},
+		},
+		Verifier: &model.Verifier{
+			Presets: map[string]model.PresetDefinition{
+				// "Z" category's lowest Order (0) beats "A" category's (5) -
+				// alphabetical category-name sorting would get this backwards.
+				"Zebra preset":    {Category: "Z category", Order: 0, Credentials: model.VerificationPreset{"pid": nil}},
+				"Apple preset":    {Category: "A category", Order: 5, Credentials: model.VerificationPreset{"ehic": nil}},
+				"Featured preset": {Featured: new(true), Credentials: model.VerificationPreset{"mdl": nil}},
+				"Uncategorized":   {Credentials: model.VerificationPreset{"pid": nil}},
+			},
+		},
+	}
+
+	client, _ := CreateTestClientWithMock(t, cfg)
+	client.cfg = cfg
+
+	reply, err := client.UIMetadata(ctx)
+	require.NoError(t, err)
+	require.NotNil(t, reply)
+
+	assert.Equal(t, []string{"Z category", "A category"}, reply.PresetCategoryOrder,
+		"category order follows each category's lowest Order, not alphabetical category name")
+
+	require.NotNil(t, reply.Presets["Featured preset"])
+	assert.True(t, reply.Presets["Featured preset"].Featured)
+	assert.False(t, reply.Presets["Zebra preset"].Featured)
+
+	assert.Equal(t, "Z category", reply.Presets["Zebra preset"].Category)
+	assert.Equal(t, 0, reply.Presets["Zebra preset"].Order)
+	assert.Equal(t, "A category", reply.Presets["Apple preset"].Category)
+	assert.Equal(t, 5, reply.Presets["Apple preset"].Order)
+	assert.Empty(t, reply.Presets["Uncategorized"].Category,
+		"an uncategorized preset carries no Category, distinct from any named group")
+}
+
+// TestUIMetadataMdocDoctypeIdentifier covers the picker's identifier for mdoc
+// scopes.
+//
+// presentation-definition.js sends UICredentialInfo.VCT as meta.doctype_value
+// for an mso_mdoc credential, but the chain that filled it read VCTM.VCT, then
+// VCTURL, then the MDDL's doctype - never the configured Doctype. A
+// registry-backed scope therefore advertised an empty identifier and the UI
+// sent an empty doctype_value, which matches nothing; and a scope carrying
+// both documents advertised the VCTM's vct while the server-side builders used
+// the MDDL's doctype.
+func TestUIMetadataMdocDoctypeIdentifier(t *testing.T) {
+	cfg := &model.Cfg{
+		Common: &model.Common{
+			CredentialMetadata: map[string]*model.CredentialMetadata{
+				// Registry-backed: doctype configured, no MDDL document.
+				"pid_mdoc": {
+					Format:  openid4vp.FormatMsoMdoc,
+					Doctype: "eu.europa.ec.eudi.pid.1",
+				},
+				// Both documents present, disagreeing.
+				"mdl": {
+					Format: openid4vp.FormatMsoMdoc,
+					VCTM:   &sdjwtvc.VCTM{VCT: "urn:something:else:1"},
+					MDDL:   &mdoc.MDDLSchema{DocType: "org.iso.18013.5.1.mDL"},
+				},
+			},
+		},
+		Verifier: &model.Verifier{},
+	}
+
+	client, _ := CreateTestClientWithMock(t, cfg)
+	client.cfg = cfg
+
+	reply, err := client.UIMetadata(t.Context())
+	require.NoError(t, err)
+
+	require.Contains(t, reply.Credentials, "pid_mdoc")
+	assert.Equal(t, "eu.europa.ec.eudi.pid.1", reply.Credentials["pid_mdoc"].VCT,
+		"a registry-backed mdoc scope names itself by its configured doctype")
+	assert.Empty(t, reply.Credentials["pid_mdoc"].VCTValues,
+		"an mdoc credential has no vct for a wallet to match")
+
+	require.Contains(t, reply.Credentials, "mdl")
+	assert.Equal(t, "org.iso.18013.5.1.mDL", reply.Credentials["mdl"].VCT,
+		"the MDDL's doctype wins over a VCTM's vct, as the server-side builders do")
+}
+
+// TestUIMetadataOmitsUnconstrainableCredential covers a scope the UI cannot
+// build a usable DCQL query for. Offering it in the picker would send a
+// credential query with an empty meta, which DCQL reads as unconstrained.
+func TestUIMetadataOmitsUnconstrainableCredential(t *testing.T) {
+	cfg := &model.Cfg{
+		Common: &model.Common{
+			CredentialMetadata: map[string]*model.CredentialMetadata{
+				"pid": {
+					Format:       openid4vp.FormatSDJWTVC,
+					VCTMFilePath: "/path/to/vctm_pid",
+					VCTM:         &sdjwtvc.VCTM{VCT: "urn:eudi:pid:1"},
+				},
+				"diploma_ldp": {
+					Format:       "ldp_vc",
+					VCTMFilePath: "/path/to/vctm_diploma",
+					VCTM:         &sdjwtvc.VCTM{VCT: "urn:eudi:diploma:1"},
+				},
+			},
+		},
+		Verifier: &model.Verifier{},
+	}
+	require.NoError(t, cfg.ResolveVCTUrls("https://apigw.example"))
+
+	client, _ := CreateTestClientWithMock(t, cfg)
+	client.cfg = cfg
+
+	reply, err := client.UIMetadata(t.Context())
+	require.NoError(t, err)
+
+	require.Contains(t, reply.Credentials, "pid")
+	assert.Equal(t, []string{"urn:eudi:pid:1"}, reply.Credentials["pid"].VCTValues,
+		"the VCTM file's own vct is preserved, not replaced by the hosting URL")
+	assert.NotContains(t, reply.Credentials, "diploma_ldp",
+		"a scope the UI cannot build a usable query for must not be offered in the picker")
+}
+
+// TestUIMetadataPresetDropsUnconstrainableCredential covers a review finding:
+// the preset path used to return an error, which took the whole /ui/metadata
+// response down - hiding every usable credential and preset - over one scope
+// the picker loop merely skips.
+//
+// A scope with no expressible constraint is not a malformed config; it is a
+// credential this verifier cannot ask for. It is dropped, and a preset left
+// with nothing to request is dropped with it.
+func TestUIMetadataPresetDropsUnconstrainableCredential(t *testing.T) {
+	client := dcqlClientFor(t, map[string]*model.CredentialMetadata{
+		"pid":         sdJWTScope("urn:eudi:pid:1"),
+		"diploma_ldp": w3cScope("urn:eudi:diploma:1"),
+	}, map[string]model.PresetDefinition{
+		"Mixed":   {Credentials: map[string]*model.VerificationPresetScope{"pid": nil, "diploma_ldp": nil}},
+		"OnlyW3C": {Credentials: map[string]*model.VerificationPresetScope{"diploma_ldp": nil}},
+		"OnlyPID": {Credentials: map[string]*model.VerificationPresetScope{"pid": nil}},
+	})
+
+	reply, err := client.UIMetadata(t.Context())
+	require.NoError(t, err, "one unconstrainable scope must not fail the whole response")
+
+	require.Contains(t, reply.Presets, "Mixed")
+	require.Len(t, reply.Presets["Mixed"].Credentials, 1,
+		"the unconstrainable credential is dropped, the usable one stays")
+	assert.Equal(t, "pid", reply.Presets["Mixed"].Credentials[0].ID)
+
+	assert.NotContains(t, reply.Presets, "OnlyW3C",
+		"a preset with nothing left to request would ask the wallet for nothing")
+	assert.Contains(t, reply.Presets, "OnlyPID")
+
+	// The picker itself is unaffected and still lists the usable credential.
+	assert.Contains(t, reply.Credentials, "pid")
+	assert.NotContains(t, reply.Credentials, "diploma_ldp")
+}
+
+// TestUIMetadataRejectsEmptyCredentialEntry pins the nil guard on the picker
+// loop. credential_metadata can hold a nil value for a present key, and Format
+// is a direct field read rather than one of the nil-safe accessors, so the
+// whole UI panicked on a config that merely parses.
+//
+// An error, not a skip: the preset path refuses a dangling scope the same way,
+// and a malformed entry is not the same as a credential that legitimately has
+// no expressible constraint - see
+// TestUIMetadataPresetDropsUnconstrainableCredential.
+func TestUIMetadataRejectsEmptyCredentialEntry(t *testing.T) {
+	cfg := &model.Cfg{
+		Common: &model.Common{
+			CredentialMetadata: map[string]*model.CredentialMetadata{
+				"broken": nil,
+			},
+		},
+		Verifier: &model.Verifier{},
+	}
+
+	client, _ := CreateTestClientWithMock(t, cfg)
+	client.cfg = cfg
+
+	var reply *UIMetadataReply
+	var err error
+	require.NotPanics(t, func() { reply, err = client.UIMetadata(t.Context()) })
+	require.Error(t, err)
+	assert.Nil(t, reply)
+	assert.Contains(t, err.Error(), "broken")
+}
+
+// TestUIMetadataNeverSerializesNullAttributes covers a review finding on
+// registry-backed mdoc scopes. Attributes is a required, non-nullable record in
+// presentation-definition.js's metadataResponseSchema, and a nil Go map
+// marshals to null - so a scope whose metadata document never loaded made the
+// whole response fail to parse, taking down every other credential and preset
+// with it.
+func TestUIMetadataNeverSerializesNullAttributes(t *testing.T) {
+	cfg := &model.Cfg{
+		Common: &model.Common{
+			CredentialMetadata: map[string]*model.CredentialMetadata{
+				// Registry-backed, no MDDL loaded: doctype resolves, so it is
+				// offered, but nothing ever set Attributes.
+				"pid_mdoc": {Format: openid4vp.FormatMsoMdoc, Doctype: "eu.europa.ec.eudi.pid.1"},
+			},
+		},
+		Verifier: &model.Verifier{},
+	}
+
+	client, _ := CreateTestClientWithMock(t, cfg)
+	client.cfg = cfg
+
+	reply, err := client.UIMetadata(t.Context())
+	require.NoError(t, err)
+	require.Contains(t, reply.Credentials, "pid_mdoc")
+	assert.NotNil(t, reply.Credentials["pid_mdoc"].Attributes)
+
+	// The picker reads attributes["en-US"] unconditionally, so the locale
+	// bucket has to exist or selecting the credential throws.
+	assert.Contains(t, reply.Credentials["pid_mdoc"].Attributes, "en-US")
+
+	encoded, err := json.Marshal(reply.Credentials["pid_mdoc"])
+	require.NoError(t, err)
+	assert.Contains(t, string(encoded), `"attributes":{"en-US":{}}`,
+		"the UI schema rejects null here, and an empty outer map throws on selection")
+	assert.NotContains(t, string(encoded), `"attributes":null`)
+}
+
+// TestSameConstraintFamily pins the preset format-override check. The meta is
+// derived from the CONFIGURED format, so an override crossing families pairs a
+// format with a constraint it does not use.
+func TestSameConstraintFamily(t *testing.T) {
+	tests := []struct {
+		configured, override string
+		want                 bool
+	}{
+		// The case the override exists for.
+		{"mso_mdoc", "mso_mdoc_zk", true},
+		{"dc+sd-jwt", "vc+sd-jwt", true},
+		{"dc+sd-jwt", "", true},
+		// jwt_vc_json is NOT family-compatible with ldp_vc: nothing issues it
+		// and the verifier has no JWT-VC path, so DCQLMetaQuery refuses it and
+		// this has to agree.
+		{"ldp_vc", "jwt_vc_json", false},
+		// Crossing families.
+		{"dc+sd-jwt", "mso_mdoc", false},
+		{"dc+sd-jwt", "ldp_vc", false},
+		{"mso_mdoc", "jwt_vc_json", false},
+		// Unknown on either side is never a match: jwt_vc_json-ld is
+		// advertised by the issuer metadata but nothing issues it, and
+		// jwt_vc_json is in the same position.
+		{"dc+sd-jwt", "jwt_vc_json-ld", false},
+		{"jwt_vc_json-ld", "dc+sd-jwt", false},
+		{"dc+sd-jwt", "something-new", false},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.configured+"->"+tt.override, func(t *testing.T) {
+			assert.Equal(t, tt.want, sameConstraintFamily(tt.configured, tt.override))
+		})
+	}
+}
+
+// TestValidZKSystemTypes mirrors what openid4vp.validateMsoMdocZkQuery
+// requires, so a preset overriding a scope to mso_mdoc_zk cannot publish a
+// query the server's own validator rejects at request time.
+func TestValidZKSystemTypes(t *testing.T) {
+	ok := []openid4vp.ZKSystemTypeSpec{{ID: "longfellow-libzk-v1_8_1", System: "longfellow-libzk-v1"}}
+	assert.True(t, validZKSystemTypes(ok))
+
+	assert.False(t, validZKSystemTypes(nil), "the ZK format requires a system list")
+	assert.False(t, validZKSystemTypes([]openid4vp.ZKSystemTypeSpec{}))
+	assert.False(t, validZKSystemTypes([]openid4vp.ZKSystemTypeSpec{{System: "longfellow-libzk-v1"}}),
+		"id is required for circuit resolution")
+	assert.False(t, validZKSystemTypes([]openid4vp.ZKSystemTypeSpec{{ID: "x"}}),
+		"system is required")
+	assert.False(t, validZKSystemTypes(append(ok, openid4vp.ZKSystemTypeSpec{ID: "y"})),
+		"one unusable entry invalidates the request")
 }

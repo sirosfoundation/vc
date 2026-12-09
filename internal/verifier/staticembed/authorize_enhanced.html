@@ -29,23 +29,16 @@
             --pending-color: #d68910;
         }
 
-        {{/* Theme variations */}}
+        {{/* Theme variations. Surfaces only: the brand colors above are
+             already the theme's, with primary_color/secondary_color applied
+             on top (model.AuthorizationPageCSSConfig.ThemeColors). Redefining
+             them here is what used to discard the operator's choice. */}}
         {{if eq .Theme "dark"}}
         :root {
             --container-bg: #1a202c;
             --text-primary: #e2e8f0;
             --text-secondary: #a0aec0;
             --border-color: #4a5568;
-        }
-        {{else if eq .Theme "blue"}}
-        :root {
-            --primary-color: #3182ce;
-            --secondary-color: #2c5282;
-        }
-        {{else if eq .Theme "purple"}}
-        :root {
-            --primary-color: #805ad5;
-            --secondary-color: #553c9a;
         }
         {{end}}
 
@@ -258,14 +251,17 @@
                 margin: 8px 0;
             }
         }
-
-        {{/* Custom CSS from configuration */}}
-        {{.CustomCSS}}
     </style>
+    {{/* An operator-supplied stylesheet, linked after the defaults above so it
+         can override them. Fetched by the browser from the URL as configured;
+         nothing here reads it from disk. */}}
     {{if .CSSFile}}
     <link rel="stylesheet" href="{{.CSSFile}}">
     {{end}}
     <link rel="icon" href="/static/favicon.png" type="image/png">
+    {{if .RedirectURI}}
+    <link rel="dns-prefetch" href="{{.RedirectURI}}">
+    {{end}}
 </head>
 <body>
     <div class="container">
@@ -360,7 +356,7 @@
                     {{range .WalletLinks}}
                     <div class="wallet-link-item" style="border: 1px solid var(--border-color, #e2e8f0); border-radius: 8px; padding: 12px;">
                         <div style="display: flex; align-items: center; gap: 8px; margin-bottom: 8px;">
-                            <a href="{{.URL}}" class="btn btn-secondary" style="text-decoration: none; text-align: center; flex: 1;">
+                            <a href="{{.URL}}" class="btn btn-secondary js-web-wallet-link" style="text-decoration: none; text-align: center; flex: 1;">
                                 🌐 Open {{.Name}}
                             </a>
                             <button class="btn btn-secondary wallet-qr-toggle" data-wallet-name="{{.Name}}" style="white-space: nowrap; padding: 8px 12px;" title="Show QR code to scan from another device">
@@ -390,20 +386,27 @@
         </div>
     </div>
 
+    <script type="importmap">
+    {
+        "imports": {
+            "@sirosfoundation/dc-api": "/static/dc-api.js"
+        }
+    }
+    </script>
     <script type="module">
         import { 
-            DigitalCredentialsClient, 
-            isDigitalCredentialsSupported,
-            isMobileDevice,
+            configure as configureDCAPI,
+            requestCredential,
+            isNativeDCAPIAvailable,
+            getBestSupportedProtocol,
             getUserFriendlyErrorMessage
-        } from '/static/digital-credentials.js';
+        } from '/static/dc-api-polyfill.js';
 
         // Configuration from server
         const config = {
             sessionId: '{{.SessionID}}',
             baseUrl: window.location.origin,
             preferredFormats: {{.PreferredFormats}},
-            useJAR: {{.UseJAR}},
             responseMode: '{{.ResponseMode}}',
             digitalCredentialsEnabled: {{.Config.DigitalCredentials.Enable}},
             allowQRFallback: {{.Config.DigitalCredentials.AllowQRFallback}},
@@ -411,6 +414,16 @@
             credentialDisplayEnabled: {{.Config.CredentialDisplay.Enable}},
             credentialDisplayRequired: {{.Config.CredentialDisplay.RequireConfirmation}}
         };
+
+        // Configure the DC API polyfill
+        configureDCAPI({
+            baseUrl: config.baseUrl,
+            sessionId: config.sessionId,
+            requestObjectUrl: `${config.baseUrl}/verification/request-object/${config.sessionId}`,
+            directPostUrl: `${config.baseUrl}/verification/direct_post`,
+            pollUrl: `${config.baseUrl}/poll/${config.sessionId}`,
+            deepLinkScheme: config.deepLinkScheme || 'openid4vp://',
+        });
 
         // UI elements
         const statusPending = document.getElementById('status-pending');
@@ -426,9 +439,9 @@
         const btnShowQR = document.getElementById('btn-show-qr');
         const showCredentialDetailsCheckbox = document.getElementById('show-credential-details');
 
-        // Check browser capabilities
-        const hasDCSupport = isDigitalCredentialsSupported();
-        const isMobile = isMobileDevice();
+        // Check browser capabilities — DC API with openid4vp protocol support
+        const hasDCSupport = isNativeDCAPIAvailable() && getBestSupportedProtocol() !== null;
+        const isMobile = /Android|webOS|iPhone|iPad|iPod|BlackBerry|IEMobile|Opera Mini/i.test(navigator.userAgent);
 
         // Initialize UI based on capabilities
         function initializeUI() {
@@ -461,24 +474,58 @@
                 // Save credential display preference before invoking wallet
                 await saveDisplayPreference();
 
-                showLoader('Requesting credential from browser wallet...');
+                showLoader('Requesting credential from wallet...');
 
-                const client = new DigitalCredentialsClient({
-                    ...config,
-                    onProgress: (message) => {
-                        console.log('Progress:', message);
-                        showLoader(message);
-                    },
-                    onError: (error) => {
-                        console.error('DC API Error:', error);
-                        handleError(error);
-                    },
-                    onSuccess: (message) => {
-                        showSuccess(message);
-                    }
+                // The signed request object. The verifier serves exactly
+                // one thing at exactly one route; the branch that used to
+                // be here fetched /verification/request/{session}, which
+                // is not a registered route (SUNET/vc#755).
+                const reqResponse = await fetch(`${config.baseUrl}/verification/request-object/${config.sessionId}`, {
+                    method: 'GET',
+                    headers: { 'Accept': 'application/oauth-authz-req+jwt' },
                 });
 
-                await client.requestCredential();
+                if (!reqResponse.ok) {
+                    throw new Error(`Failed to fetch authorization request: ${reqResponse.status}`);
+                }
+
+                const authRequest = await reqResponse.text();
+
+                // Use polyfill — it tries native DC API first, then falls back
+                const credential = await requestCredential(authRequest);
+
+                showLoader('Submitting credential...');
+
+                // Submit credential response to verifier
+                const body = new URLSearchParams({
+                    response: typeof credential.data === 'string'
+                        ? credential.data
+                        : JSON.stringify(credential.data),
+                    state: config.sessionId,
+                });
+
+                const submitResponse = await fetch(`${config.baseUrl}/verification/direct_post`, {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+                    body,
+                });
+
+                if (!submitResponse.ok) {
+                    const errorText = await submitResponse.text();
+                    throw new Error(`Failed to submit credential: ${submitResponse.status} - ${errorText}`);
+                }
+
+                if (submitResponse.redirected) {
+                    window.location.href = submitResponse.url;
+                    return;
+                }
+
+                const result = await submitResponse.json();
+                if (result.redirect_uri) {
+                    window.location.href = result.redirect_uri;
+                } else {
+                    showSuccess('Credential verified successfully!');
+                }
 
             } catch (error) {
                 handleError(error);
@@ -619,6 +666,49 @@
                 if (qrDiv) {
                     const isHidden = qrDiv.classList.toggle('hidden');
                     btn.textContent = isHidden ? '📷 QR' : '✕ Hide QR';
+                }
+            });
+        });
+
+        // Same-device web wallet: tell the verifier this browser is leaving
+        // /authorize so direct_post can return redirect_uri. Cross-device
+        // (QR, modified-click new tab) keeps polling on this page instead.
+        async function markWalletFollowsRedirect() {
+            const showDetails = showCredentialDetailsCheckbox
+                ? showCredentialDetailsCheckbox.checked
+                : false;
+            const response = await fetch('/verification/session-preference', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({
+                    session_id: config.sessionId,
+                    show_credential_details: showDetails,
+                    wallet_follows_redirect: true,
+                }),
+                keepalive: true,
+            });
+            if (!response.ok) {
+                throw new Error(`Failed to mark same-device flow: ${response.status}`);
+            }
+        }
+
+        document.querySelectorAll('.js-web-wallet-link').forEach(link => {
+            link.addEventListener('click', async (event) => {
+                if (event.button !== 0 || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) {
+                    return;
+                }
+                event.preventDefault();
+                const url = link.href;
+                try {
+                    await markWalletFollowsRedirect();
+                    if (pollInterval) {
+                        clearInterval(pollInterval);
+                        pollInterval = null;
+                    }
+                    window.location.href = url;
+                } catch (err) {
+                    console.error('Failed to mark same-device flow, opening wallet in a new tab so this page can still redirect', err);
+                    window.open(url, '_blank', 'noopener');
                 }
             });
         });

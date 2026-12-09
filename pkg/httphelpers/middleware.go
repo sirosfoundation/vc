@@ -9,21 +9,20 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
-	"strings"
 	"sync"
 	"time"
 
+	"github.com/SUNET/vc/pkg/cache"
 	"github.com/SUNET/vc/pkg/helpers"
 	"github.com/SUNET/vc/pkg/logger"
 	"github.com/SUNET/vc/pkg/model"
 
 	"github.com/gin-gonic/gin"
 	"github.com/lithammer/shortuuid/v4"
-	ginratelimit "github.com/ljahier/gin-ratelimit"
 
 	"github.com/gin-contrib/gzip"
 	"github.com/gin-contrib/sessions"
-	"github.com/gin-contrib/sessions/cookie"
+	gsessions "github.com/gorilla/sessions"
 )
 
 type middlewareHandler struct {
@@ -171,15 +170,46 @@ func (m *middlewareHandler) Gzip(ctx context.Context) gin.HandlerFunc {
 }
 
 func (m *middlewareHandler) UserSession(name, authKey, encKey string, opts sessions.Options) gin.HandlerFunc {
-	store := cookie.NewStore([]byte(authKey), []byte(encKey))
+	return sessions.Sessions(name, newCookieStore(authKey, encKey, opts))
+}
+
+// cookieStore is gorilla's CookieStore behind gin-contrib's Store interface.
+//
+// gin-contrib's own cookie.Store exists for this, but its Options() only
+// assigns CookieStore.Options - the browser-facing Max-Age. Gorilla clamps
+// how long an encoded cookie stays DECODABLE separately, through
+// CookieStore.MaxAge, which also sets the age on every securecookie codec.
+// Using gin-contrib's store left those codecs at gorilla's default of 30
+// days, so a copied session cookie could be replayed for a month however
+// short the configured session was (SUNET/vc#756).
+//
+// Wrapping gorilla directly rather than type-asserting gin-contrib's store
+// to an interface{ MaxAge(int) }: an assertion that stops matching fails
+// open, silently restoring the 30 days.
+type cookieStore struct {
+	*gsessions.CookieStore
+}
+
+// Options sets the cookie attributes AND the decode lifetime.
+func (s cookieStore) Options(opts sessions.Options) {
+	s.CookieStore.Options = opts.ToGorillaOptions()
+	// Last, and not folded into the line above: MaxAge writes
+	// Options.MaxAge itself and is the only thing that reaches the codecs.
+	s.CookieStore.MaxAge(opts.MaxAge)
+}
+
+// newCookieStore builds the session store. Separate from UserSession so the
+// decode lifetime can be tested without standing up a gin engine.
+func newCookieStore(authKey, encKey string, opts sessions.Options) sessions.Store {
+	store := cookieStore{gsessions.NewCookieStore([]byte(authKey), []byte(encKey))}
 	store.Options(opts)
-	return sessions.Sessions(name, store)
+	return store
 }
 
 // SessionOrAPIAuth returns middleware that accepts either a valid session (identified by sessionKey)
 // or falls through to the provided API auth middleware. When a session is present and a SPOCP
-// engine is provided, the middleware runs the same method+path+subject authorization check that
-// API clients go through, so one set of rules governs both paths.
+// engine is provided, one set of rules governs both paths: a session no rule accepts on this
+// request answers 403, and a request naming no pair reads through the store's reach filter.
 func (m *middlewareHandler) SessionOrAPIAuth(sessionKey string, apiAuth gin.HandlerFunc, engine *SafeEngine, service string) gin.HandlerFunc {
 	log := m.log.New("session_or_api_auth")
 	return func(c *gin.Context) {
@@ -193,31 +223,30 @@ func (m *middlewareHandler) SessionOrAPIAuth(sessionKey string, apiAuth gin.Hand
 		subject, _ := session.Get("admin_subject").(string)
 
 		// SPOCP authorization check.
+		if engine != nil && subject == "" {
+			c.AbortWithStatusJSON(http.StatusForbidden, gin.H{"error": "session missing subject"})
+			return
+		}
+		reach, ok := bindResourceReach(c, engine, service, subject, log)
+		if !ok {
+			return
+		}
 		if engine != nil {
-			if subject == "" {
-				c.AbortWithStatusJSON(http.StatusForbidden, gin.H{"error": "session missing subject"})
+			// A pair the engine allows has a rule accepting this request, so
+			// no accepting rule refuses a named pair as well.
+			if reach.Nothing() {
+				log.Info("spocp_denied", "subject", subject, "service", service, "method", c.Request.Method, "path", c.FullPath(),
+					"req_id", c.GetString("req_id"))
+				c.AbortWithStatusJSON(http.StatusForbidden, gin.H{"error": "insufficient permissions"})
 				return
 			}
 
-			// Store allowedAuthenticSources authentic sources and scopes for downstream handlers (DB filtering).
-			allowedAuthenticSources := AllowedAuthenticSources(engine, subject)
-			c.Set("spocp_allowed_authentic_sources", allowedAuthenticSources)
-			allowedScopes := AllowedScopes(engine, subject)
-			c.Set("spocp_allowed_scopes", allowedScopes)
-
-			// For session users, resource-level SPOCP checks only apply when
-			// the request carries explicit resource pairs. Search/list endpoints
-			// without resource params rely on DB-level filtering via the allowed
-			// lists above.
-			pairs := extractResourcePairs(c)
-			for _, p := range pairs {
-				query := BuildSPOCPQuery(service, c.Request.Method, c.FullPath(), subject, p.authenticSource, p.scope)
-				if !engine.QueryElement(query) {
-					log.Info("spocp_denied", "subject", subject, "service", service, "method", c.Request.Method, "path", c.FullPath(),
-						"authentic_source", p.authenticSource, "scope", p.scope)
-					c.AbortWithStatusJSON(http.StatusForbidden, gin.H{"error": "insufficient permissions"})
-					return
-				}
+			// A request naming no pair is answered by the store, filtered by the reach.
+			guard := resourceGuard{engine: engine, service: service, subject: subject, log: log}
+			c.Set(resourceGuardKey, guard)
+			if !guard.allows(c, extractResourcePairs(c)) {
+				c.AbortWithStatusJSON(http.StatusForbidden, gin.H{"error": "insufficient permissions"})
+				return
 			}
 		}
 
@@ -253,17 +282,7 @@ func extractResourcePairs(c *gin.Context) []resourcePair {
 		}
 	}
 
-	// Inject synthetic scope for identity mapping endpoints — these have
-	// authentic_source but no scope in the document model.
-	if strings.Contains(c.FullPath(), "/identity/mapping") {
-		for i := range pairs {
-			if pairs[i].authenticSource != "" && pairs[i].scope == "" {
-				pairs[i].scope = "identity_mapping"
-			}
-		}
-	}
-
-	return deduplicatePairs(pairs)
+	return normalizeResourcePairs(c, pairs)
 }
 
 // extractBodyResourcePairs parses a JSON body and returns all
@@ -373,23 +392,50 @@ func deduplicatePairs(pairs []resourcePair) []resourcePair {
 	return out
 }
 
-// RateLimiter implements a token bucket rate limiter using gin-ratelimit
+// RateLimiter implements a fixed-window rate limiter backed by a RateLimitCounter.
+// The counter provides atomic increment, so concurrent requests within the same
+// instance (or across HA instances when backed by MongoDB) are correctly counted.
 type RateLimiter struct {
-	tokenBucket *ginratelimit.TokenBucket
+	counter           cache.RateLimitCounter
+	requestsPerMinute int64
+	window            time.Duration
 }
 
-// NewRateLimiter creates a new rate limiter using token bucket algorithm.
-// requestsPerMinute: maximum requests allowed per minute per IP
-func (m *middlewareHandler) NewRateLimiter(requestsPerMinute int) *RateLimiter {
-	tb := ginratelimit.NewTokenBucket(requestsPerMinute, 1*time.Minute)
+// NewRateLimiter creates a rate limiter that uses the provided counter for
+// atomic per-IP request counting. Keys are namespaced by route path automatically.
+func NewRateLimiter(counter cache.RateLimitCounter, requestsPerMinute int) *RateLimiter {
 	return &RateLimiter{
-		tokenBucket: tb,
+		counter:           counter,
+		requestsPerMinute: int64(requestsPerMinute),
+		window:            1 * time.Minute,
 	}
 }
 
-// Middleware returns a Gin middleware handler that enforces rate limiting by IP
+// Middleware returns a Gin middleware handler that enforces rate limiting by client IP.
 func (rl *RateLimiter) Middleware() gin.HandlerFunc {
-	return ginratelimit.RateLimitByIP(rl.tokenBucket)
+	return func(c *gin.Context) {
+		key := c.FullPath() + ":" + c.ClientIP()
+
+		count, err := rl.counter.IncrementWithTTL(c.Request.Context(), key, rl.window)
+		if err != nil {
+			// Backend failure — fail closed.
+			c.AbortWithStatusJSON(http.StatusServiceUnavailable, gin.H{
+				"error":             "service_unavailable",
+				"error_description": "Rate limiter unavailable. Please try again later.",
+			})
+			return
+		}
+
+		if count > rl.requestsPerMinute {
+			c.AbortWithStatusJSON(http.StatusTooManyRequests, gin.H{
+				"error":             "rate_limit_exceeded",
+				"error_description": "Too many requests. Please try again later.",
+			})
+			return
+		}
+
+		c.Next()
+	}
 }
 
 // CSRFProtection returns middleware that enforces CSRF token validation on
@@ -428,8 +474,16 @@ func (m *middlewareHandler) CSRFProtection(sessionKey string) gin.HandlerFunc {
 }
 
 // CustomBranding returns a middleware that serves custom logo and favicon files
-// when configured in common.branding. Requests not matching /static/logo.png or
-// /static/favicon.png are passed through unchanged.
+// when configured in common.branding. Requests for a path this does not name
+// are passed through unchanged.
+//
+// Both mount points are listed because the services do not agree on one. The
+// apigw and the verifier mount their assets at /static; the registry's admin
+// GUI mounts its own at /admin/static and references /admin/static/logo.png,
+// so for as long as this matched /static alone the registry admin stayed on
+// the built-in logo whatever the operator configured (SUNET/vc#930). Matching
+// an exact set rather than, say, any path ending in logo.png keeps a service
+// that serves an unrelated file of that name out of it.
 func (m *middlewareHandler) CustomBranding(branding model.Branding) gin.HandlerFunc {
 	log := m.log.New("branding")
 	var logoOnce, faviconOnce sync.Once
@@ -460,6 +514,14 @@ func (m *middlewareHandler) CustomBranding(branding model.Branding) gin.HandlerF
 		if err := f.Close(); err != nil {
 			log.Error(err, "failed to close file", "path", path)
 		}
+		// These are small, operator-supplied files with no reliable validator:
+		// c.File's Last-Modified has one-second precision and a replacement may
+		// preserve the mtime, so a conditional request could 304 a changed logo.
+		// Don't store, and drop the request's validators so the body is always
+		// sent rather than answered from a stale date.
+		c.Header("Cache-Control", "no-store")
+		c.Request.Header.Del("If-Modified-Since")
+		c.Request.Header.Del("If-None-Match")
 		c.File(path)
 		c.Abort()
 		return true
@@ -467,15 +529,50 @@ func (m *middlewareHandler) CustomBranding(branding model.Branding) gin.HandlerF
 
 	return func(c *gin.Context) {
 		switch c.Request.URL.Path {
-		case "/static/logo.png":
+		case "/static/logo.png", "/admin/static/logo.png":
 			if serveIfReadable(c, branding.LogoPath, &logoOnce) {
 				return
 			}
-		case "/static/favicon.png":
+		case "/static/favicon.png", "/admin/static/favicon.png":
 			if serveIfReadable(c, branding.FaviconPath, &faviconOnce) {
 				return
 			}
 		}
+		c.Next()
+	}
+}
+
+// MaxBodySize returns middleware that limits the size of request bodies.
+// Requests exceeding maxBytes receive a 413 Payload Too Large response.
+func (m *middlewareHandler) MaxBodySize(maxBytes int64) gin.HandlerFunc {
+	return func(c *gin.Context) {
+		if c.Request.Body != nil {
+			c.Request.Body = http.MaxBytesReader(c.Writer, c.Request.Body, maxBytes)
+		}
+		c.Next()
+	}
+}
+
+// SecurityHeaders returns middleware that sets standard security headers on all responses.
+// When tlsEnabled is true, HSTS (Strict-Transport-Security) is also set.
+func (m *middlewareHandler) SecurityHeaders(tlsEnabled bool) gin.HandlerFunc {
+	return func(c *gin.Context) {
+		c.Header("X-Content-Type-Options", "nosniff")
+		c.Header("X-Frame-Options", "DENY")
+		if tlsEnabled {
+			// max-age=63072000 = 2 years; includeSubDomains applies to all subdomains
+			c.Header("Strict-Transport-Security", "max-age=63072000; includeSubDomains")
+		}
+		c.Next()
+	}
+}
+
+// AdminCSP returns middleware that sets a restrictive Content-Security-Policy for admin UI pages.
+// 'unsafe-eval' is required by the Alpine.js runtime (new AsyncFunction) used to compile
+// x-* directives; the alternative is the @alpinejs/csp precompiled build.
+func (m *middlewareHandler) AdminCSP() gin.HandlerFunc {
+	return func(c *gin.Context) {
+		c.Header("Content-Security-Policy", "default-src 'self'; script-src 'self' 'unsafe-eval'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; font-src 'self'; frame-ancestors 'none'")
 		c.Next()
 	}
 }

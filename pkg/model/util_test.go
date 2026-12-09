@@ -1,8 +1,16 @@
 package model
 
 import (
+	"encoding/json"
 	"testing"
 	"time"
+
+	"github.com/SUNET/vc/pkg/mdoc"
+	"github.com/SUNET/vc/pkg/openid4vp"
+	"github.com/SUNET/vc/pkg/sdjwtvc"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 func TestBoolVal(t *testing.T) {
@@ -25,53 +33,6 @@ func TestBoolVal(t *testing.T) {
 				t.Errorf("BoolVal() = %v, want %v", got, tt.want)
 			}
 		})
-	}
-}
-
-func TestBoolPtr(t *testing.T) {
-	p := BoolPtr(true)
-	if p == nil || *p != true {
-		t.Error("BoolPtr(true) should return pointer to true")
-	}
-	p = BoolPtr(false)
-	if p == nil || *p != false {
-		t.Error("BoolPtr(false) should return pointer to false")
-	}
-}
-
-func TestLeafs_Empty(t *testing.T) {
-	var l Leafs
-	if !l.Empty() {
-		t.Error("nil leafs should be empty")
-	}
-
-	l = Leafs{}
-	if !l.Empty() {
-		t.Error("empty leafs should be empty")
-	}
-
-	l = Leafs{{Value: []byte("data")}}
-	if l.Empty() {
-		t.Error("non-empty leafs should not be empty")
-	}
-}
-
-func TestLeafs_Array(t *testing.T) {
-	var l Leafs
-	if arr := l.Array(); arr != nil {
-		t.Errorf("nil leafs array should be nil, got %v", arr)
-	}
-
-	l = Leafs{
-		{Value: []byte("a")},
-		{Value: []byte("b")},
-	}
-	arr := l.Array()
-	if len(arr) != 2 {
-		t.Fatalf("expected 2 elements, got %d", len(arr))
-	}
-	if string(arr[0]) != "a" || string(arr[1]) != "b" {
-		t.Errorf("unexpected values: %v", arr)
 	}
 }
 
@@ -290,14 +251,6 @@ func TestGetFormatForScope(t *testing.T) {
 	}
 }
 
-func TestVCTUrlsForScopes(t *testing.T) {
-	cfg := &Cfg{Common: &Common{CredentialMetadata: map[string]*CredentialMetadata{}}}
-	urls := cfg.VCTUrlsForScopes([]string{"a", "b"})
-	if len(urls) != 0 {
-		t.Errorf("expected empty, got %v", urls)
-	}
-}
-
 func TestVCTIdentifiersForScopes(t *testing.T) {
 	cfg := &Cfg{Common: &Common{CredentialMetadata: map[string]*CredentialMetadata{}}}
 	ids := cfg.VCTIdentifiersForScopes([]string{"a", "b"})
@@ -330,4 +283,353 @@ func TestOpenID4VPConfig_GetPresentationRequestsDir(t *testing.T) {
 	if c.GetPresentationRequestsDir() != "/tmp/requests" {
 		t.Errorf("unexpected dir: %s", c.GetPresentationRequestsDir())
 	}
+}
+
+// TestDCQLMetaQueryByFormat pins the meta constraint to the credential's
+// FORMAT (OpenID4VP 1.0 6.4.1) rather than to whichever metadata document
+// happens to be loaded.
+//
+// Both misreadings are represented below: an mso_mdoc scope that carries a
+// VCTM (which a "has a VCTM?" test calls SD-JWT) and a registry-backed mdoc
+// scope with a configured doctype and no MDDL (which a "has an MDDL?" test
+// leaves unconstrained).
+func TestDCQLMetaQueryByFormat(t *testing.T) {
+	tests := []struct {
+		name         string
+		cm           *CredentialMetadata
+		wantOK       bool
+		wantVCTs     []string
+		wantDoctype  string
+		wantTypeVals [][]string
+	}{
+		{
+			name:     "sd-jwt is constrained by its canonical vct",
+			cm:       &CredentialMetadata{Format: openid4vp.FormatSDJWTVC, VCTM: &sdjwtvc.VCTM{VCT: "urn:eudi:pid:1"}},
+			wantOK:   true,
+			wantVCTs: []string{"urn:eudi:pid:1"},
+		},
+		{
+			// Still issued by this repo and treated as SD-JWT elsewhere.
+			name:     "legacy vc+sd-jwt is treated as SD-JWT",
+			cm:       &CredentialMetadata{Format: "vc+sd-jwt", VCTM: &sdjwtvc.VCTM{VCT: "urn:eudi:pid:1"}},
+			wantOK:   true,
+			wantVCTs: []string{"urn:eudi:pid:1"},
+		},
+		{
+			// Format's own `default:"dc+sd-jwt"`.
+			name:     "empty format follows the declared default",
+			cm:       &CredentialMetadata{VCTM: &sdjwtvc.VCTM{VCT: "urn:eudi:pid:1"}},
+			wantOK:   true,
+			wantVCTs: []string{"urn:eudi:pid:1"},
+		},
+		{
+			// Fallback for a scope whose MDDL never loaded.
+			name:        "configured doctype is used when no MDDL is loaded",
+			cm:          &CredentialMetadata{Format: openid4vp.FormatMsoMdoc, Doctype: "eu.europa.ec.eudi.pid.1"},
+			wantOK:      true,
+			wantDoctype: "eu.europa.ec.eudi.pid.1",
+		},
+		{
+			// The MDDL wins: loadMDDLSchema fills it from the registry lookup
+			// too, and IssuerMetadata advertises mddl.DocType in every case,
+			// so the configured value is a source selector and not necessarily
+			// the doctype the issued credential carries.
+			name: "the loaded MDDL wins over a differing configured doctype",
+			cm: &CredentialMetadata{
+				Format:  openid4vp.FormatMsoMdoc,
+				Doctype: "eu.europa.ec.eudi.pid.1",
+				MDDL:    &mdoc.MDDLSchema{DocType: "org.iso.18013.5.1.mDL"},
+			},
+			wantOK:      true,
+			wantDoctype: "org.iso.18013.5.1.mDL",
+		},
+		{
+			// Routed by format, not by which document is loaded: a VCTM does
+			// not make this an SD-JWT scope.
+			name: "an mdoc carrying a VCTM is still an mdoc",
+			cm: &CredentialMetadata{
+				Format:  openid4vp.FormatMsoMdoc,
+				Doctype: "org.iso.18013.5.1.mDL",
+				VCTM:    &sdjwtvc.VCTM{VCT: "urn:something:else:1"},
+			},
+			wantOK:      true,
+			wantDoctype: "org.iso.18013.5.1.mDL",
+		},
+		{
+			// An mdoc carries a doctype and never a vct, and ResolveVCTUrls
+			// may back-fill that vct from the hosting URL - so using it as a
+			// doctype_value would ask for something no issued mdoc has.
+			name:   "an mdoc with only a VCTM is unusable, not a vct query",
+			cm:     &CredentialMetadata{Format: openid4vp.FormatMsoMdoc, VCTM: &sdjwtvc.VCTM{VCT: "urn:eudi:pid:1"}},
+			wantOK: false,
+		},
+		{
+			name:   "an mdoc with no identifier at all is unusable",
+			cm:     &CredentialMetadata{Format: openid4vp.FormatMsoMdoc},
+			wantOK: false,
+		},
+		{
+			// No credential_type_values: nothing to constrain by, and the bare
+			// base type would match every W3C credential in the wallet.
+			name:   "W3C with no configured type values is unusable",
+			cm:     &CredentialMetadata{Format: "ldp_vc", VCTM: &sdjwtvc.VCTM{VCT: "urn:eudi:diploma:1"}},
+			wantOK: false,
+		},
+		{
+			name: "W3C is constrained by its configured type values",
+			cm: &CredentialMetadata{
+				Format:               "ldp_vc",
+				CredentialTypeValues: [][]string{{openid4vp.BaseVCTypeIRI, "https://example.org/diploma#DiplomaCredential"}},
+			},
+			wantOK:       true,
+			wantTypeVals: [][]string{{openid4vp.BaseVCTypeIRI, "https://example.org/diploma#DiplomaCredential"}},
+		},
+		{
+			// Base-only narrows nothing, so it is dropped and nothing remains.
+			name: "a base-only alternative is not a constraint",
+			cm: &CredentialMetadata{
+				Format:               "ldp_vc",
+				CredentialTypeValues: [][]string{{openid4vp.BaseVCTypeIRI}},
+			},
+			wantOK: false,
+		},
+		{
+			// Reachable from a valid config: a map lookup that missed.
+			name:   "nil receiver reports rather than panics",
+			cm:     nil,
+			wantOK: false,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var meta openid4vp.MetaQuery
+			var ok bool
+			require.NotPanics(t, func() { meta, ok = tt.cm.DCQLMetaQuery() })
+			assert.Equal(t, tt.wantOK, ok)
+			if !tt.wantOK {
+				assert.Equal(t, openid4vp.MetaQuery{}, meta, "an unusable constraint must be empty, not partially filled")
+				return
+			}
+			assert.Equal(t, tt.wantVCTs, meta.VCTValues)
+			assert.Equal(t, tt.wantDoctype, meta.DoctypeValue)
+			assert.Equal(t, tt.wantTypeVals, meta.TypeValues)
+		})
+	}
+}
+
+// TestVCTMRawWithVCTMalformed pins the refusal path. A JSON "null" unmarshals
+// without error into a nil map, and assigning into one panics - which would
+// take down issuance, not just config load, since the same helper runs there.
+func TestVCTMRawWithVCTMalformed(t *testing.T) {
+	for _, raw := range []string{"null", "[]", `"a string"`, "not json at all", ""} {
+		t.Run(raw, func(t *testing.T) {
+			got, changed := vctmRawWithVCT([]byte(raw), "https://apigw.example/type-metadata/pid")
+			assert.False(t, changed, "an unrewritable document must be refused, not rewritten")
+			assert.Equal(t, raw, string(got), "and handed back untouched")
+		})
+	}
+
+	// And resolution survives one: the scope keeps its in-memory identifier
+	// rather than panicking on the unrewritable bytes. loadVCTM refuses such
+	// a document earlier, so this is the second line of defence.
+	cm := &CredentialMetadata{
+		Format: openid4vp.FormatSDJWTVC, VCTMFilePath: "/path/to/vctm.json",
+		VCTM: &sdjwtvc.VCTM{}, VCTMRaw: []byte("null"),
+	}
+	cfg := &Cfg{Common: &Common{CredentialMetadata: map[string]*CredentialMetadata{"pid": cm}}}
+	require.NoError(t, cfg.ResolveVCTUrls("https://apigw.example"))
+	assert.Equal(t, "https://apigw.example/type-metadata/pid", cm.GetVCTM().VCT)
+	assert.Equal(t, "null", string(cm.GetVCTMRaw()), "unrewritable bytes are left alone")
+}
+
+// TestResolveVCTUrlsRejectsNilEntry pins the malformed-entry rule at the one
+// place every consumer goes through.
+//
+// A present key holding nil is a config typo, not an absent scope. Left to
+// each caller it is a panic waiting to happen - Client.New dereferences it
+// during verifier startup, before any handler-level guard can run.
+func TestResolveVCTUrlsRejectsNilEntry(t *testing.T) {
+	cfg := &Cfg{Common: &Common{CredentialMetadata: map[string]*CredentialMetadata{"broken": nil}}}
+	err := cfg.ResolveVCTUrls("https://apigw.example")
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "broken")
+}
+
+// TestReplaceVCT states what the option means, and what it deliberately does
+// not touch.
+//
+// The served document ALWAYS declares a vct - one without it is not Type
+// Metadata (SD-JWT VC 6.3), so there is no "publish it bare" case. What the
+// option decides is whose identifier that is when the file brought its own:
+// the file's by default, so a URN survives publication, or the hosting URL
+// when this deployment owns the type.
+func TestReplaceVCT(t *testing.T) {
+	const hosted = "https://apigw.example/type-metadata/pid"
+
+	localVCTM := func(vct string, replace *bool) *CredentialMetadata {
+		raw := []byte(`{"name":"PID"}`)
+		if vct != "" {
+			raw = []byte(`{"vct":"` + vct + `","name":"PID"}`)
+		}
+		return &CredentialMetadata{
+			Format:       openid4vp.FormatSDJWTVC,
+			VCTMFilePath: "/path/to/vctm_pid.json",
+			VCTM:         &sdjwtvc.VCTM{VCT: vct},
+			VCTMRaw:      raw,
+			ReplaceVCT:   replace,
+		}
+	}
+
+	tests := []struct {
+		name    string
+		cm      *CredentialMetadata
+		wantVCT string
+	}{
+		{"no vct in the file takes the hosting URL", localVCTM("", nil), hosted},
+		{"and replace_vct changes nothing there", localVCTM("", new(true)), hosted},
+		{"a declared urn is kept by default", localVCTM("urn:eudi:pid:1", nil), "urn:eudi:pid:1"},
+		{"explicit false keeps it too", localVCTM("urn:eudi:pid:1", new(false)), "urn:eudi:pid:1"},
+		{"replace_vct overwrites a declared urn", localVCTM("urn:eudi:pid:1", new(true)), hosted},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			cfg := &Cfg{Common: &Common{CredentialMetadata: map[string]*CredentialMetadata{"pid": tt.cm}}}
+			require.NoError(t, cfg.ResolveVCTUrls("https://apigw.example"),
+				"the option must never make a scope unloadable")
+
+			// One identifier, four readers: the body, the query, the issuer
+			// metadata, and the document served at the hosting URL.
+			assert.Equal(t, tt.wantVCT, tt.cm.GetVCTM().VCT)
+			assert.Equal(t, tt.wantVCT, tt.cm.vctIdentifier())
+
+			meta, ok := tt.cm.DCQLMetaQuery()
+			require.True(t, ok, "the scope stays requestable whatever the option says")
+			assert.Equal(t, []string{tt.wantVCT}, meta.VCTValues)
+
+			var served map[string]any
+			require.NoError(t, json.Unmarshal(tt.cm.GetVCTMRaw(), &served))
+			assert.Equal(t, tt.wantVCT, served["vct"],
+				"the served document must declare the same identifier the credential names")
+			assert.Equal(t, "PID", served["name"], "and keep the rest of the file")
+		})
+	}
+}
+
+// TestW3CTypes covers the issuance side: the compact-term list the issuer
+// metadata advertises and issueVC20 mints from, whether it reads them back
+// from that metadata or falls back to this directly.
+//
+// A verifier reads CredentialTypeValues instead. The asymmetry is deliberate:
+// the representations differ (compact terms against fully expanded IRIs, not
+// derivable from one another without JSON-LD expansion), and so does the bare
+// base type - issuing a credential typed only "VerifiableCredential" is
+// unspecific, while requesting one matches every W3C credential in the wallet.
+func TestW3CTypes(t *testing.T) {
+	tests := []struct {
+		name string
+		cm   *CredentialMetadata
+		want []string
+	}{
+		{
+			// Compact terms, as OID4VCI Appendix A.1 and the W3C VC data model
+			// use them - not the expanded IRIs DCQL matches on.
+			name: "configured types are used as written",
+			cm:   &CredentialMetadata{CredentialTypes: []string{"VerifiableCredential", "DiplomaCredential"}},
+			want: []string{"VerifiableCredential", "DiplomaCredential"},
+		},
+		{
+			// What the issuer metadata always advertised.
+			name: "unset falls back to the base type",
+			cm:   &CredentialMetadata{},
+			want: []string{"VerifiableCredential"},
+		},
+		{
+			name: "nil receiver",
+			cm:   nil,
+			want: []string{"VerifiableCredential"},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			assert.Equal(t, tt.want, tt.cm.W3CTypes())
+		})
+	}
+
+	// A clone, so a caller cannot edit the configuration every later request
+	// is built from.
+	cm := &CredentialMetadata{CredentialTypes: []string{"VerifiableCredential", "DiplomaCredential"}}
+	got := cm.W3CTypes()
+	got[1] = "mutated"
+	assert.Equal(t, []string{"VerifiableCredential", "DiplomaCredential"}, cm.CredentialTypes)
+}
+
+// TestW3CTypesAlwaysCarriesTheBaseType covers a review finding: the W3C VC data
+// model requires every credential to carry VerifiableCredential, and a
+// verifier's type_values alternatives name its IRI - so minting without it
+// produces a credential that matches nothing.
+func TestW3CTypesAlwaysCarriesTheBaseType(t *testing.T) {
+	tests := []struct {
+		name string
+		cm   *CredentialMetadata
+		want []string
+	}{
+		{"unset defaults to the base type", &CredentialMetadata{}, []string{baseVCType}},
+		{"nil receiver too", nil, []string{baseVCType}},
+		{
+			"a config omitting the base type gets it prepended",
+			&CredentialMetadata{CredentialTypes: []string{"DiplomaCredential"}},
+			[]string{baseVCType, "DiplomaCredential"},
+		},
+		{
+			"a config already naming it is left alone",
+			&CredentialMetadata{CredentialTypes: []string{baseVCType, "DiplomaCredential"}},
+			[]string{baseVCType, "DiplomaCredential"},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			assert.Equal(t, tt.want, tt.cm.W3CTypes())
+		})
+	}
+}
+
+// TestCredentialMetadataAccessorsAreNilSafe pins every accessor against a nil
+// receiver.
+//
+// A nil *CredentialMetadata is reachable without a programming error - a map
+// lookup that missed, or a present key holding nil - and every accessor took
+// c.mu.RLock() before reading anything, so either turned into a panic.
+func TestCredentialMetadataAccessorsAreNilSafe(t *testing.T) {
+	var cm *CredentialMetadata
+
+	assert.NotPanics(t, func() {
+		assert.Nil(t, cm.GetVCTM())
+		assert.Empty(t, cm.GetVCTURL())
+		assert.Nil(t, cm.GetVCTMRaw())
+		assert.Nil(t, cm.GetAttributes())
+		assert.Empty(t, cm.GetIntegrity())
+		assert.Nil(t, cm.GetMDDL())
+		assert.Nil(t, cm.GetMDDLRaw())
+		assert.False(t, cm.IsLocalVCTM())
+		assert.False(t, cm.IsLocalMDDL())
+
+		names, loaded := cm.DeclaredClaimNames()
+		assert.Nil(t, names)
+		assert.False(t, loaded)
+
+		meta, ok := cm.DCQLMetaQuery()
+		assert.False(t, ok)
+		assert.Equal(t, openid4vp.MetaQuery{}, meta)
+	})
+
+	// The shape that reaches these accessors in practice: a present key whose
+	// value is nil, which a plain "was it found" check does not catch.
+	cfg := &Cfg{Common: &Common{CredentialMetadata: map[string]*CredentialMetadata{"broken": nil}}}
+	assert.NotPanics(t, func() {
+		assert.Nil(t, cfg.GetCredentialMetadata("broken").GetVCTM())
+		assert.Empty(t, cfg.GetCredentialMetadata("nosuchscope").GetVCTURL())
+	})
 }

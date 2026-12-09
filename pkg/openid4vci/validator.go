@@ -13,7 +13,7 @@ func NewValidator() (*validator.Validate, error) {
 	validate := validator.New(validator.WithRequiredStructEnabled())
 
 	validate.RegisterTagNameFunc(func(fld reflect.StructField) string {
-		name := strings.SplitN(fld.Tag.Get("json"), ",", 2)[0]
+		name, _, _ := strings.Cut(fld.Tag.Get("json"), ",")
 
 		if name == "-" {
 			return ""
@@ -21,6 +21,13 @@ func NewValidator() (*validator.Validate, error) {
 
 		return name
 	})
+
+	// PARRequest.DynamicParams is tagged safe_key, and an unregistered tag
+	// panics when the struct is first parsed - not merely when the field is
+	// set - so this is required for any validation of that struct at all.
+	if err := RegisterSafeKey(validate); err != nil {
+		return nil, err
+	}
 
 	return validate, nil
 }

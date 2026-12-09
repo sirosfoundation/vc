@@ -4,7 +4,7 @@ background_color: "#0d4f8b"
 text_color: "#ffffff"
 ---
 
-# eduID Credential
+# EduID Credential
 
 A verifiable credential for educational identity, based on PID ARF 1.8. Provides identity attributes for students and staff within the education and research sector.
 
@@ -29,8 +29,6 @@ A verifiable credential for educational identity, based on PID ARF 1.8. Provides
 - `birth_family_name` "Birth Last Name" (string): Last name(s) or surname(s) at birth [sd=always]
 - `birth_given_name` "Birth First Name" (string): First name(s), including middle name(s), at birth [sd=always]
 - `sex` "Sex" (string): Recorded sex or gender, using standard codes [sd=always]
-- `email` "Email" (string): Person's email address [sd=always]
-  - sv: "E-post" - Personens e-postadress
 - `phone_number` "Mobile" (string): Person's mobile phone number [sd=always]
   - sv: "Mobilnummer" - Personens mobilnummer
 - `address` "Address" (object): Person's residential address [sd=always]
@@ -58,6 +56,7 @@ A verifiable credential for educational identity, based on PID ARF 1.8. Provides
 - `document_number` "Document Number" (string): Unique identifier of the eduID document [sd=always]
 - `issuing_jurisdiction` "Issuing Region" (string): Regional or local subdivision that issued the document [sd=never]
 - `trust_anchor` "Trust Anchor" (string): The trust anchor used to verify the document [sd=never]
+- `assurance_level` "Assurance Level (SWAMID URI)" (string): Strongest recognised SWAMID Assurance Framework URI from SAML attribute `eduPersonAssurance` — one of `http://www.swamid.se/policy/assurance/al1`, `.../al2`, or `.../al3`. Other assurance URIs in the same attribute (including REFEDS IAP) are ignored. [sd=always]
 
 ## Images
 

@@ -8,7 +8,6 @@ import (
 	"crypto/x509"
 	"encoding/base64"
 	"encoding/pem"
-	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -16,9 +15,6 @@ import (
 	"github.com/golang-jwt/jwt/v5"
 	"github.com/sirosfoundation/go-cryptoutil"
 )
-
-// ErrPKCS11NotSupported is returned when PKCS#11 support is not compiled in.
-var ErrPKCS11NotSupported = errors.New("PKCS#11 support not compiled in; rebuild with -tags=pkcs11")
 
 // KeyMaterial holds a private key with its optional certificate and chain
 type KeyMaterial struct {
@@ -43,7 +39,7 @@ const (
 type KeyConfig struct {
 	// File-based configuration
 	PrivateKeyPath string `yaml:"private_key_path" validate:"required_without=PKCS11"` // Path to PEM key file
-	ChainPath      string `yaml:"chain_path"`                                          // Path to certificate chain (optional)
+	ChainPath      string `yaml:"chain_path"`                                          // Path to certificate chain (optional). Should contain the signing certificate followed by intermediates, and the root certificate if it is not in the system trust store
 
 	// HSM-based configuration
 	PKCS11 *PKCS11Config `yaml:"pkcs11" validate:"required_without=PrivateKeyPath"` // PKCS#11 HSM config (optional)

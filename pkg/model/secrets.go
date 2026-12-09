@@ -17,12 +17,51 @@ type Secrets struct {
 // CommonSecrets holds secrets from the common section
 type CommonSecrets struct {
 	Mongo MongoSecrets `yaml:"mongo,omitempty"`
+	SQL   SQLSecrets   `yaml:"sql,omitempty"`
+	// HA holds credentials for the HA-mode pub/sub backend (Redis / Valkey).
+	HA HASecrets `yaml:"ha,omitempty"`
+}
+
+// HASecrets holds secrets for the HA section of the common config.
+type HASecrets struct {
+	// PubSub holds the Redis / Valkey ACL credentials used by the HA
+	// pub/sub bus. Omitted entirely when the backend is unauthenticated.
+	PubSub PubSubSecrets `yaml:"pubsub,omitempty"`
+}
+
+// PubSubSecrets holds Redis / Valkey ACL credentials for the HA pub/sub bus.
+type PubSubSecrets struct {
+	// Username is the ACL username (Redis 6+ / Valkey). Optional.
+	Username string `yaml:"username,omitempty"`
+	// Password is the ACL password (Redis 6+ / Valkey) or the single
+	// AUTH password on older servers.
+	Password string `yaml:"password,omitempty"`
 }
 
 // MongoSecrets holds the mongo connection URI (may contain credentials)
 type MongoSecrets struct {
 	// URI is the MongoDB connection string, which may include authentication credentials
 	URI string `yaml:"uri"`
+}
+
+// SQLSecrets holds relational database passwords, keyed by backend.
+type SQLSecrets struct {
+	// Postgres holds the Postgres connection password
+	Postgres PostgresSecrets `yaml:"postgres,omitempty"`
+	// MariaDB holds the MariaDB connection password
+	MariaDB MariaDBSecrets `yaml:"mariadb,omitempty"`
+}
+
+// PostgresSecrets holds the Postgres connection password
+type PostgresSecrets struct {
+	// Password is the Postgres connection password
+	Password string `yaml:"password"`
+}
+
+// MariaDBSecrets holds the MariaDB connection password
+type MariaDBSecrets struct {
+	// Password is the MariaDB connection password
+	Password string `yaml:"password"`
 }
 
 // APIGWSecrets holds API gateway secrets
@@ -104,6 +143,12 @@ type OIDCOPSecrets struct {
 	// Only clients listed here will have their secrets applied; clients not
 	// present in this map keep whatever value the main config provides (which
 	// will be empty after ApplySecrets clears them).
+	//
+	// A client whose entry sets client_secret_env is filled from the
+	// environment AFTER this map is applied, so the environment wins. The
+	// key is a client_id, which means a client whose client_id_env names
+	// the environment too is matched on the resolved value - the loader
+	// resolves identities before calling ApplySecrets.
 	StaticClients map[string]string `yaml:"static_clients,omitempty" doc_example:"<client_id>: \"<client_secret>\""`
 }
 
@@ -125,6 +170,26 @@ func (cfg *Cfg) ApplySecrets(secrets *Secrets) {
 		}
 		if cfg.Common.Mongo.URI == "" && secrets.Common.Mongo.URI != "" {
 			cfg.Common.Mongo.URI = secrets.Common.Mongo.URI
+		}
+		// SQL passwords: fill from secrets only when the main config leaves them empty,
+		// same split as Mongo.URI above.
+		if cfg.Common.SQL.Postgres != nil && cfg.Common.SQL.Postgres.Password == "" && secrets.Common.SQL.Postgres.Password != "" {
+			cfg.Common.SQL.Postgres.Password = secrets.Common.SQL.Postgres.Password
+		}
+		if cfg.Common.SQL.MariaDB != nil && cfg.Common.SQL.MariaDB.Password == "" && secrets.Common.SQL.MariaDB.Password != "" {
+			cfg.Common.SQL.MariaDB.Password = secrets.Common.SQL.MariaDB.Password
+		}
+		// Redis/Valkey ACL creds for the HA pub/sub bus. Same split as
+		// Mongo.URI: only backfill when the main config leaves the field
+		// empty, so a deployment can keep the credentials in config.yaml
+		// (default) or in the separate secrets file.
+		if cfg.Common.HA.PubSub != nil {
+			if cfg.Common.HA.PubSub.Username == "" && secrets.Common.HA.PubSub.Username != "" {
+				cfg.Common.HA.PubSub.Username = secrets.Common.HA.PubSub.Username
+			}
+			if cfg.Common.HA.PubSub.Password == "" && secrets.Common.HA.PubSub.Password != "" {
+				cfg.Common.HA.PubSub.Password = secrets.Common.HA.PubSub.Password
+			}
 		}
 	}
 

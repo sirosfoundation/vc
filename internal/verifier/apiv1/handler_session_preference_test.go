@@ -43,11 +43,18 @@ func TestUpdateSessionPreference(t *testing.T) {
 			sessionExists: false,
 			expectError:   true,
 		},
+		{
+			name:          "empty session id rejected",
+			sessionID:     "",
+			preference:    true,
+			sessionExists: false,
+			expectError:   true,
+		},
 	}
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			client, _ := CreateTestClientWithMock(nil)
+			client, _ := CreateTestClientWithMock(t, nil)
 
 			// Setup session if needed
 			if tt.sessionExists {
@@ -79,7 +86,43 @@ func TestUpdateSessionPreference(t *testing.T) {
 	}
 }
 
-// TestConfirmCredentialDisplay tests the ConfirmCredentialDisplay handler
+func TestUpdateSessionPreference_WalletFollowsRedirect(t *testing.T) {
+	ctx := t.Context()
+	client, _ := CreateTestClientWithMock(t, nil)
+
+	authCtx := createTestDBSessionForPrefs("session-wallet-redirect")
+	authCtx.ShowCredentialDetails = true
+	require.NoError(t, client.cacheService.AuthContext.Create(ctx, authCtx))
+
+	flag := true
+	resp, err := client.UpdateSessionPreference(ctx, &UpdateSessionPreferenceRequest{
+		SessionID:             "session-wallet-redirect",
+		ShowCredentialDetails: true,
+		WalletFollowsRedirect: &flag,
+	})
+	require.NoError(t, err)
+	require.NotNil(t, resp)
+	assert.True(t, resp.Success)
+
+	updated, err := client.cacheService.AuthContext.GetByID(ctx, "session-wallet-redirect")
+	require.NoError(t, err)
+	assert.True(t, updated.WalletFollowsRedirect)
+	assert.True(t, updated.ShowCredentialDetails)
+
+	// A later display-preference save must not clear the flag.
+	resp, err = client.UpdateSessionPreference(ctx, &UpdateSessionPreferenceRequest{
+		SessionID:             "session-wallet-redirect",
+		ShowCredentialDetails: false,
+	})
+	require.NoError(t, err)
+	require.NotNil(t, resp)
+
+	updated, err = client.cacheService.AuthContext.GetByID(ctx, "session-wallet-redirect")
+	require.NoError(t, err)
+	assert.True(t, updated.WalletFollowsRedirect, "omitting wallet_follows_redirect must leave the flag set")
+	assert.False(t, updated.ShowCredentialDetails)
+}
+
 func TestConfirmCredentialDisplay(t *testing.T) {
 	ctx := t.Context()
 
@@ -136,7 +179,7 @@ func TestConfirmCredentialDisplay(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			client, _ := CreateTestClientWithMock(nil)
+			client, _ := CreateTestClientWithMock(t, nil)
 
 			// Setup session if needed
 			if tt.authCtxSetup != nil {
@@ -227,7 +270,7 @@ func TestGetCredentialDisplayData(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			client, _ := CreateTestClientWithMock(nil)
+			client, _ := CreateTestClientWithMock(t, nil)
 
 			// Setup session if needed
 			if tt.authCtxSetup != nil {
@@ -296,11 +339,11 @@ func TestFlattenClaimsForDisplay(t *testing.T) {
 			name: "flat claims unchanged",
 			input: map[string]any{
 				"given_name": "Helen",
-				"birthdate": "1996-01-30",
+				"birthdate":  "1996-01-30",
 			},
 			expect: map[string]any{
 				"given_name": "Helen",
-				"birthdate": "1996-01-30",
+				"birthdate":  "1996-01-30",
 			},
 		},
 		{
@@ -317,7 +360,7 @@ func TestFlattenClaimsForDisplay(t *testing.T) {
 				},
 			},
 			expect: map[string]any{
-				"given_name":             "Helen",
+				"given_name":              "Helen",
 				"place_of_birth.locality": "Stockholm",
 				"place_of_birth.country":  "SE",
 				"address.street_address":  "Tulegatan",

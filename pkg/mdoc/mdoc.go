@@ -95,8 +95,8 @@ type MDoc struct {
 	// IssuingJurisdiction is the country subdivision code (ISO 3166-2) of the issuing jurisdiction.
 	IssuingJurisdiction *string `json:"issuing_jurisdiction,omitempty" cbor:"issuing_jurisdiction,omitempty" validate:"omitempty"`
 
-	// Nationality is the nationality of the mDL holder (ISO 3166-1 alpha-2).
-	Nationality *string `json:"nationality,omitempty" cbor:"nationality,omitempty" validate:"omitempty,len=2"`
+	// Nationalities lists the mDL holder's nationalities (ISO 3166-1 alpha-2 codes).
+	Nationalities []string `json:"nationalities,omitempty" cbor:"nationalities,omitempty" validate:"omitempty,dive,len=2"`
 
 	// ResidentCity is the city where the mDL holder lives.
 	// Maximum 150 characters, Latin1 encoding.
@@ -130,6 +130,10 @@ type MDoc struct {
 
 	// SignatureUsualMark is an image of the signature or usual mark of the mDL holder.
 	SignatureUsualMark []byte `json:"signature_usual_mark,omitempty" cbor:"signature_usual_mark,omitempty"`
+
+	// PseudonymSeed is a fixed-length seed value used to derive holder-specific
+	// pseudonyms for pseudonymous authentication schemes.
+	PseudonymSeed []byte `json:"pseudonym_seed,omitempty" cbor:"pseudonym_seed,omitempty" validate:"omitempty,len=32"`
 }
 
 // DrivingPrivilege represents a single driving privilege category.
@@ -178,8 +182,12 @@ type AgeOver struct {
 
 // DeviceKeyInfo contains information about the device key used for mdoc authentication.
 type DeviceKeyInfo struct {
-	// DeviceKey is the public key of the device (COSE_Key format).
-	DeviceKey []byte `json:"deviceKey" cbor:"deviceKey" validate:"required"`
+	// DeviceKey is the public key of the device, embedded directly as a
+	// COSE_Key structure (a CBOR map) per ISO 18013-5 - not pre-serialized
+	// to bytes and wrapped in a byte string (a real bug caught by Google's
+	// https://digital-credentials.dev/ demo; see the deviceKeyInfo comment
+	// inside MSOBuilder.Build in mso.go for the full explanation).
+	DeviceKey COSEKey `json:"deviceKey" cbor:"deviceKey" validate:"required"`
 
 	// KeyAuthorizations contains authorized namespaces and data elements.
 	KeyAuthorizations *KeyAuthorizations `json:"keyAuthorizations,omitempty" cbor:"keyAuthorizations,omitempty"`
@@ -231,6 +239,20 @@ type MobileSecurityObject struct {
 
 	// ValidityInfo contains validity timestamps.
 	ValidityInfo ValidityInfo `json:"validityInfo" cbor:"validityInfo" validate:"required"`
+
+	// Status references the Token Status List entry for this credential (optional).
+	Status *MSOStatus `json:"status,omitempty" cbor:"status,omitempty"`
+}
+
+// MSOStatus is the MSO status claim (draft-ietf-oauth-status-list).
+type MSOStatus struct {
+	StatusList *MSOStatusList `json:"status_list" cbor:"status_list"`
+}
+
+// MSOStatusList locates a credential's entry in a Status List Token.
+type MSOStatusList struct {
+	Idx uint64 `json:"idx" cbor:"idx"`
+	URI string `json:"uri" cbor:"uri"`
 }
 
 // IssuerSignedItem represents a single signed data element.
@@ -283,6 +305,13 @@ type DeviceResponseMdoc struct {
 	Documents      []DocumentMdoc  `cbor:"documents,omitempty"`
 	DocumentErrors []DocumentError `json:"documentErrors,omitempty" cbor:"documentErrors,omitempty"`
 	Status         uint64          `cbor:"status"`
+	// ZkDocuments carries zero-knowledge (Longfellow) proof-of-possession
+	// documents, multipaz's "zkDocuments" extension to the standard ISO
+	// 18013-5 DeviceResponse (used for the "mso_mdoc_zk" DCQL format).
+	// Empty/absent for a plain "mso_mdoc" DeviceResponse - this field is
+	// purely additive and does not affect Documents-based verification.
+	// See zk.go and zk_verifier.go.
+	ZkDocuments []ZkDocumentMdoc `cbor:"zkDocuments,omitempty"`
 }
 
 type DocumentError map[string]int

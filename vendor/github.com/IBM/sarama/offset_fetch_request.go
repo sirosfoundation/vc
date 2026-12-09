@@ -20,10 +20,17 @@ type OffsetFetchRequest struct {
 	RequireStable bool   // v7+
 	partitions    map[string][]int32
 	Groups        []OffsetFetchRequestGroup // v8+
+
+	// clear RequireStable when a broker only supports versions below 7
+	// (otherwise the request fails to encode)
+	dropUnsupportedRequireStable bool
 }
 
 func (r *OffsetFetchRequest) setVersion(v int16) {
 	r.Version = v
+	if v < 7 && r.dropUnsupportedRequireStable {
+		r.RequireStable = false
+	}
 }
 
 func NewOffsetFetchRequest(
@@ -172,6 +179,9 @@ func (r *OffsetFetchRequest) decode(pd packetDecoder, version int16) (err error)
 		if err != nil {
 			return err
 		}
+		if groupCount < 0 {
+			return errInvalidArrayLength
+		}
 		if groupCount > 0 {
 			r.Groups = make([]OffsetFetchRequestGroup, groupCount)
 		}
@@ -239,7 +249,7 @@ func (r *OffsetFetchRequest) decode(pd packetDecoder, version int16) (err error)
 	}
 
 	r.partitions = make(map[string][]int32, partitionCount)
-	for i := 0; i < partitionCount; i++ {
+	for range partitionCount {
 		topic, err := pd.getString()
 		if err != nil {
 			return err

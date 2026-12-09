@@ -3,6 +3,7 @@ package cache
 import (
 	"context"
 	"fmt"
+	"sync"
 	"testing"
 	"time"
 
@@ -232,7 +233,7 @@ func TestGet_NoSearchFields(t *testing.T) {
 	result, err := cache.Get(ctx, query)
 	assert.Error(t, err)
 	assert.Nil(t, result)
-	assert.Contains(t, err.Error(), "query must have at least one search field")
+	assert.Contains(t, err.Error(), "no searchable field set on the query")
 }
 
 func TestGet_NotFound(t *testing.T) {
@@ -386,9 +387,9 @@ func TestForfeitAuthorizationCode_AlreadyUsed(t *testing.T) {
 
 	// Second forfeit attempt - trying to reuse an already-used authorization code
 	// This should fail as it's a security violation (code replay attack)
-	result2, err := cache.ForfeitAuthorizationCode(ctx, query)
+	replayResult, err := cache.ForfeitAuthorizationCode(ctx, query)
 	assert.Error(t, err, "Attempting to forfeit an already-forfeited code should fail")
-	assert.Nil(t, result2)
+	assert.Nil(t, replayResult)
 	assert.Contains(t, err.Error(), "already forfeited", "Error should indicate the code was already forfeited")
 
 	// Verify the context remains marked as forfeited
@@ -416,11 +417,11 @@ func TestRedeemPreAuthorizedCode_MultipleClients(t *testing.T) {
 	assert.Contains(t, result.RedeemedBy, "thumbprint-client-1")
 
 	// Second client also redeems successfully
-	result2, err := cache.RedeemPreAuthorizedCode(ctx, "preauth-code-123", "thumbprint-client-2")
+	secondClientResult, err := cache.RedeemPreAuthorizedCode(ctx, "preauth-code-123", "thumbprint-client-2")
 	require.NoError(t, err)
-	assert.Equal(t, "preauth-session", result2.SessionID)
-	assert.Contains(t, result2.RedeemedBy, "thumbprint-client-1")
-	assert.Contains(t, result2.RedeemedBy, "thumbprint-client-2")
+	assert.Equal(t, "preauth-session", secondClientResult.SessionID)
+	assert.Contains(t, secondClientResult.RedeemedBy, "thumbprint-client-1")
+	assert.Contains(t, secondClientResult.RedeemedBy, "thumbprint-client-2")
 
 	// Same client trying again is rejected
 	result3, err := cache.RedeemPreAuthorizedCode(ctx, "preauth-code-123", "thumbprint-client-1")
@@ -639,7 +640,7 @@ func TestSetAuthenticSource_NotFound(t *testing.T) {
 	assert.Equal(t, ErrNoDocuments, err)
 }
 
-func TestSetIdentifier_BySessionID(t *testing.T) {
+func TestSetAuthenticSourcePersonID_BySessionID(t *testing.T) {
 	ctx := context.Background()
 	cache := NewMemoryStore(5 * time.Minute)
 
@@ -650,16 +651,16 @@ func TestSetIdentifier_BySessionID(t *testing.T) {
 
 	query := &AuthorizationContext{SessionID: "session-add-identity"}
 
-	err := cache.SetIdentifier(ctx, query, "john-doe-id")
+	err := cache.SetAuthenticSourcePersonID(ctx, query, "john-doe-id")
 	require.NoError(t, err)
 
 	// Verify the identifier was set
 	retrieved, err := cache.Get(ctx, &AuthorizationContext{SessionID: "session-add-identity"})
 	require.NoError(t, err)
-	assert.Equal(t, "john-doe-id", retrieved.Identifier)
+	assert.Equal(t, "john-doe-id", retrieved.AuthenticSourcePersonID)
 }
 
-func TestSetIdentifier_BySessionID_WithRequestURI(t *testing.T) {
+func TestSetAuthenticSourcePersonID_BySessionID_WithRequestURI(t *testing.T) {
 	ctx := context.Background()
 	cache := NewMemoryStore(5 * time.Minute)
 
@@ -671,52 +672,52 @@ func TestSetIdentifier_BySessionID_WithRequestURI(t *testing.T) {
 
 	query := &AuthorizationContext{SessionID: "session-identity-uri"}
 
-	err := cache.SetIdentifier(ctx, query, "jane-id")
+	err := cache.SetAuthenticSourcePersonID(ctx, query, "jane-id")
 	require.NoError(t, err)
 
 	// Verify the identifier was set
 	retrieved, err := cache.Get(ctx, &AuthorizationContext{SessionID: "session-identity-uri"})
 	require.NoError(t, err)
-	assert.Equal(t, "jane-id", retrieved.Identifier)
+	assert.Equal(t, "jane-id", retrieved.AuthenticSourcePersonID)
 }
 
-func TestSetIdentifier_NilQuery(t *testing.T) {
+func TestSetAuthenticSourcePersonID_NilQuery(t *testing.T) {
 	ctx := context.Background()
 	cache := NewMemoryStore(5 * time.Minute)
 
-	err := cache.SetIdentifier(ctx, nil, "test-id")
+	err := cache.SetAuthenticSourcePersonID(ctx, nil, "test-id")
 	assert.Error(t, err)
 	assert.Contains(t, err.Error(), "query cannot be nil")
 }
 
-func TestSetIdentifier_EmptyIdentifier(t *testing.T) {
+func TestSetAuthenticSourcePersonID_Empty(t *testing.T) {
 	ctx := context.Background()
 	cache := NewMemoryStore(5 * time.Minute)
 
 	query := &AuthorizationContext{SessionID: "session-123"}
-	err := cache.SetIdentifier(ctx, query, "")
+	err := cache.SetAuthenticSourcePersonID(ctx, query, "")
 	assert.Error(t, err)
-	assert.Contains(t, err.Error(), "identifier cannot be empty")
+	assert.Contains(t, err.Error(), "authentic_source_person_id cannot be empty")
 }
 
-func TestSetIdentifier_NoSessionID(t *testing.T) {
+func TestSetAuthenticSourcePersonID_NoSessionID(t *testing.T) {
 	ctx := context.Background()
 	cache := NewMemoryStore(5 * time.Minute)
 
 	query := &AuthorizationContext{}
 
-	err := cache.SetIdentifier(ctx, query, "test-id")
+	err := cache.SetAuthenticSourcePersonID(ctx, query, "test-id")
 	assert.Error(t, err)
 	assert.Contains(t, err.Error(), "session_id cannot be empty")
 }
 
-func TestSetIdentifier_NotFound(t *testing.T) {
+func TestSetAuthenticSourcePersonID_NotFound(t *testing.T) {
 	ctx := context.Background()
 	cache := NewMemoryStore(5 * time.Minute)
 
 	query := &AuthorizationContext{SessionID: "non-existent"}
 
-	err := cache.SetIdentifier(ctx, query, "test-id")
+	err := cache.SetAuthenticSourcePersonID(ctx, query, "test-id")
 	assert.Error(t, err)
 	assert.Equal(t, ErrNoDocuments, err)
 }
@@ -901,4 +902,79 @@ func TestSave_ValidationsFieldValidation(t *testing.T) {
 			}
 		})
 	}
+}
+
+// Get hands out the pointer this cache holds, and returns before the
+// caller is finished with it. So a store method that writes through that
+// pointer races every reader already holding one - and the mutex does not
+// help, because the reader is not calling the store any more.
+//
+// /authorize is exactly such a reader: it fetches the context, reads
+// ExpiresAt, and two overlapping authorization requests put that read and
+// ExtendExpiry's write on the same field. Run under -race, this fails if
+// either writer mutates in place.
+func TestMemoryStoreWritersDoNotMutateHandedOutDocuments(t *testing.T) {
+	store := NewMemoryStore(5 * time.Minute)
+	ctx := context.Background()
+
+	require.NoError(t, store.Save(ctx, &AuthorizationContext{
+		SessionID:  "race-session",
+		RequestURI: "https://example.com/race",
+		Code:       "race-code",
+		ExpiresAt:  time.Now().Add(time.Minute).Unix(),
+	}))
+
+	held, err := store.GetByID(ctx, "race-session")
+	require.NoError(t, err)
+
+	var start, finished sync.WaitGroup
+	start.Add(1)
+	finished.Add(3)
+
+	// A reader holding the pointer, as /authorize does. The values are
+	// accumulated rather than discarded so the reads actually happen -
+	// a bare `_ = held.ExpiresAt` can be optimised away, and then the
+	// test proves nothing.
+	var observed int64
+	go func() {
+		defer finished.Done()
+		start.Wait()
+		for range 20000 {
+			observed += held.ExpiresAt
+			if held.AuthProvider != "" {
+				observed++
+			}
+		}
+	}()
+
+	go func() {
+		defer finished.Done()
+		start.Wait()
+		for i := range 20000 {
+			_ = store.ExtendExpiry(ctx, &AuthorizationContext{SessionID: "race-session"},
+				time.Now().Add(time.Duration(i+2)*time.Minute).Unix())
+		}
+	}()
+
+	go func() {
+		defer finished.Done()
+		start.Wait()
+		for range 20000 {
+			_ = store.SetAuthProvider(ctx, "race-session", AuthProviderFields{
+				AuthProvider:    "openid4vp",
+				AuthenticSource: "source",
+			})
+		}
+	}()
+
+	start.Done()
+	finished.Wait()
+
+	// The writes still took effect on the stored document, so copying has
+	// not quietly turned them into no-ops.
+	stored, err := store.GetByID(ctx, "race-session")
+	require.NoError(t, err)
+	assert.Equal(t, "openid4vp", stored.AuthProvider)
+	assert.Greater(t, stored.ExpiresAt, held.ExpiresAt)
+	_ = observed
 }

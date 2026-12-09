@@ -11,17 +11,11 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/SUNET/vc/pkg/cache"
+	"github.com/SUNET/vc/pkg/jose"
 	"github.com/SUNET/vc/pkg/logger"
 	"github.com/SUNET/vc/pkg/model"
 	"github.com/SUNET/vc/pkg/tokenstatuslist"
 )
-
-// int64Ptr is a helper to create a pointer to an int64
-//
-//go:fix inline
-func int64Ptr(v int64) *int64 {
-	return new(v)
-}
 
 // mockTokenStatusListIssuer is a mock implementation of the TokenStatusListIssuer interface for testing
 type mockTokenStatusListIssuer struct {
@@ -29,6 +23,8 @@ type mockTokenStatusListIssuer struct {
 	cwtCache cache.Cache[[]byte]
 	sections []int64
 	err      error
+	jwks     *jose.JWKS
+	jwksErr  error
 }
 
 func newMockTokenStatusListIssuer() *mockTokenStatusListIssuer {
@@ -80,6 +76,17 @@ func (m *mockTokenStatusListIssuer) SetSections(sections []int64) {
 
 func (m *mockTokenStatusListIssuer) SetError(err error) {
 	m.err = err
+}
+
+func (m *mockTokenStatusListIssuer) SigningKeySet(ctx context.Context) (*jose.JWKS, error) {
+	if m.jwksErr != nil {
+		return nil, m.jwksErr
+	}
+	return m.jwks, nil
+}
+
+func (m *mockTokenStatusListIssuer) HealthProbe(ctx context.Context) error {
+	return m.err
 }
 
 // newTestClient creates a Client with mock dependencies for testing

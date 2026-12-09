@@ -1,7 +1,11 @@
 # Compile
 FROM docker.sunet.se/iam_vc/gobuild:local AS builder
 
-ENV GOTOOLCHAIN=auto
+# GOTOOLCHAIN=local, matching dockerfiles/worker: "auto" cannot work with
+# GOPROXY=off, because it answers a go.mod the base image is too old for by
+# downloading a toolchain the disabled proxy then denies. local fails
+# instead with the version mismatch, which names the thing to fix.
+ENV GOTOOLCHAIN=local
 ENV GOFLAGS=-mod=vendor
 ENV GOPROXY=off
 ENV GONOSUMDB=*
@@ -24,5 +28,10 @@ WORKDIR /
 
 RUN apk add --no-cache ca-certificates
 
+# Run as non-root user for security hardening
+RUN addgroup -S vctools && adduser -S vctools -G vctools
+
 COPY --from=builder /go/src/app/bin/gen_bootstrap /go/src/app/bin/gen_config_docs \
     /go/src/app/bin/jwt_issuer /usr/local/bin/
+
+USER vctools

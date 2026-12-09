@@ -6,10 +6,14 @@ import (
 	"crypto/rand"
 	"crypto/x509"
 	"crypto/x509/pkix"
-	//"github.com/fxamacker/cbor/v2"
-	"math/big"
+	"fmt"
 	"testing"
 	"time"
+
+	"github.com/SUNET/vc/pkg/mdoc/zkcircuit"
+
+	//"github.com/fxamacker/cbor/v2"
+	"math/big"
 )
 
 func createTestSignerAndCert(t *testing.T) (*ecdsa.PrivateKey, []*x509.Certificate) {
@@ -124,8 +128,85 @@ func TestMSOBuilder_AddDataElement(t *testing.T) {
 	if item.ElementValue != "Doe" {
 		t.Errorf("ElementValue = %v, want Doe", item.ElementValue)
 	}
-	if len(item.Random) != 32 {
-		t.Errorf("Random length = %d, want 32", len(item.Random))
+	if len(item.Random) != 16 {
+		t.Errorf("Random length = %d, want 16", len(item.Random))
+	}
+}
+
+// TestMSOBuilder_AddDataElement_PseudonymSeedUsesShorterSalt guards the
+// pseudonym_seed-specific 8-byte salt branch in AddDataElement, which had no
+// test coverage: an 8-byte-too-many salt would silently push the encoded
+// IssuerSignedItem past the Longfellow ZK circuit's 128-byte item limit.
+func TestMSOBuilder_AddDataElement_PseudonymSeedUsesShorterSalt(t *testing.T) {
+	builder := NewMSOBuilder(DocType)
+
+	if err := builder.AddDataElement(Namespace, "pseudonym_seed", make([]byte, 32)); err != nil {
+		t.Fatalf("AddDataElement() error = %v", err)
+	}
+
+	item := builder.namespaces[Namespace][0]
+	if len(item.Random) != 8 {
+		t.Errorf("Random length = %d, want 8", len(item.Random))
+	}
+}
+
+// TestMSOBuilder_WithSaltBytes_OverridesEvenPseudonymSeed guards
+// WithSaltBytes: a Vega-only schema needs EVERY element's salt fixed at
+// exactly 32 bytes, including pseudonym_seed's normally-shorter 8-byte
+// salt (its whole reason to be shorter - Longfellow's item-size ceiling -
+// doesn't apply to a schema that isn't also serving Longfellow).
+func TestMSOBuilder_WithSaltBytes_OverridesEvenPseudonymSeed(t *testing.T) {
+	builder := NewMSOBuilder(DocType).WithSaltBytes(32)
+
+	if err := builder.AddDataElement(Namespace, "family_name", "Doe"); err != nil {
+		t.Fatalf("AddDataElement() error = %v", err)
+	}
+	if err := builder.AddDataElement(Namespace, "pseudonym_seed", make([]byte, 32)); err != nil {
+		t.Fatalf("AddDataElement() error = %v", err)
+	}
+
+	for _, item := range builder.namespaces[Namespace] {
+		if len(item.Random) != 32 {
+			t.Errorf("%s: Random length = %d, want 32", item.ElementID, len(item.Random))
+		}
+	}
+}
+
+// TestMSOBuilder_WithSaltBytes_RejectsUnsupportedValue guards the
+// point-of-use validation in AddDataElement: MSOBuilder is exported and
+// Issuer.Issue accepts a schema constructed directly in Go, bypassing
+// LoadMDDLSchema's own validation entirely - a caller going through
+// WithSaltBytes directly must still be rejected before the make([]byte,
+// saltSize) allocation, not just at the JSON-loading boundary.
+func TestMSOBuilder_WithSaltBytes_RejectsUnsupportedValue(t *testing.T) {
+	for _, saltBytes := range []int{zkcircuit.MinSaltBytes - 1, zkcircuit.MaxSaltBytes + 1, 1000000000} {
+		t.Run(fmt.Sprintf("saltBytes=%d", saltBytes), func(t *testing.T) {
+			builder := NewMSOBuilder(DocType).WithSaltBytes(saltBytes)
+
+			err := builder.AddDataElement(Namespace, "family_name", "Doe")
+			if err == nil {
+				t.Fatal("expected an error for an unsupported salt size, got none")
+			}
+		})
+	}
+}
+
+func TestMSOBuilder_WithSaltBytes_ZeroKeepsDefaultSizing(t *testing.T) {
+	builder := NewMSOBuilder(DocType).WithSaltBytes(0)
+
+	if err := builder.AddDataElement(Namespace, "family_name", "Doe"); err != nil {
+		t.Fatalf("AddDataElement() error = %v", err)
+	}
+	if err := builder.AddDataElement(Namespace, "pseudonym_seed", make([]byte, 32)); err != nil {
+		t.Fatalf("AddDataElement() error = %v", err)
+	}
+
+	items := builder.namespaces[Namespace]
+	if len(items[0].Random) != 16 {
+		t.Errorf("family_name Random length = %d, want 16 (default)", len(items[0].Random))
+	}
+	if len(items[1].Random) != 8 {
+		t.Errorf("pseudonym_seed Random length = %d, want 8 (default)", len(items[1].Random))
 	}
 }
 
@@ -174,6 +255,46 @@ func TestMSOBuilder_Build(t *testing.T) {
 	// Verify namespace has items
 	if len(issuerNameSpaces[Namespace]) != 3 {
 		t.Errorf("expected 3 items in namespace, got %d", len(issuerNameSpaces[Namespace]))
+	}
+}
+
+func TestMSOBuilder_WithStatus_SurvivesSignAndVerify(t *testing.T) {
+	priv, certChain := createTestSignerAndCert(t)
+	deviceKey := createTestDeviceKey(t)
+	now := time.Now()
+
+	build := func(withStatus bool) *MobileSecurityObject {
+		b := NewMSOBuilder(DocType).
+			WithValidity(now, now.Add(time.Hour)).
+			WithDeviceKey(deviceKey).
+			WithSigner(priv, certChain)
+		if withStatus {
+			b.WithStatus("https://registry.example.com/statuslists/3", 42)
+		}
+		if err := b.AddDataElement(Namespace, "family_name", "Doe"); err != nil {
+			t.Fatalf("AddDataElement() error = %v", err)
+		}
+		signed, _, err := b.Build()
+		if err != nil {
+			t.Fatalf("Build() error = %v", err)
+		}
+		mso, err := VerifyMSO(signed, certChain[0])
+		if err != nil {
+			t.Fatalf("VerifyMSO() error = %v", err)
+		}
+		return mso
+	}
+
+	got := build(true).Status
+	if got == nil || got.StatusList == nil {
+		t.Fatal("status missing from verified MSO")
+	}
+	if got.StatusList.URI != "https://registry.example.com/statuslists/3" || got.StatusList.Idx != 42 {
+		t.Errorf("status = %+v, want uri .../statuslists/3 idx 42", got.StatusList)
+	}
+
+	if build(false).Status != nil {
+		t.Error("MSO without WithStatus must carry no status")
 	}
 }
 

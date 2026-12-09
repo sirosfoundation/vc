@@ -1,8 +1,12 @@
 package openid4vp
 
 import (
+	"crypto/sha256"
+	"crypto/sha512"
 	"encoding/base64"
 	"encoding/json"
+	"fmt"
+	"hash"
 
 	"github.com/lestrrat-go/jwx/v3/jwk"
 )
@@ -35,7 +39,7 @@ type RequestObject struct {
 	Nonce string `json:"nonce" uri:"nonce" validate:"required"`
 
 	// ResponseMode REQUIRED. Defined in [OAuth.Responses]. This parameter can be used (through the new Response Mode direct_post) to ask the Wallet to send the response to the Verifier via an HTTPS connection (see Section 8.2 for more details). It can also be used to request that the resulting response be encrypted (see Section 8.3 for more details).
-	ResponseMode string `json:"response_mode,omitempty" uri:"response_mode" validate:"omitempty,oneof=form_post direct_post direct_post.jwt dc_api.jwt"`
+	ResponseMode string `json:"response_mode,omitempty" uri:"response_mode" validate:"omitempty,oneof=form_post direct_post direct_post.jwt dc_api.jwt ia_post ia_post.jwt"`
 
 	// dcql_query
 	DCQLQuery *DCQL `json:"dcql_query,omitempty" bson:"dcql_query,omitempty" validate:"omitempty,dive"`
@@ -48,14 +52,42 @@ type RequestObject struct {
 	// RequestURIMethod: OPTIONAL. A string determining the HTTP method to be used when the request_uri parameter is included in the same request. Two case-sensitive valid values are defined in this specification: get and post. If request_uri_method value is get, the Wallet MUST send the request to retrieve the Request Object using the HTTP GET method, i.e., as defined in [RFC9101]. If request_uri_method value is post, a supporting Wallet MUST send the request using the HTTP POST method as detailed in Section 5.10. If the request_uri_method parameter is not present, the Wallet MUST process the request_uri parameter as defined in [RFC9101]. Wallets not supporting the post method will send a GET request to the Request URI (default behavior as defined in [RFC9101]). request_uri_method parameter MUST NOT be present if a request_uri parameter is not present. If the Verifier set the request_uri_method parameter value to post and there is no other means to convey its capabilities to the Wallet, it SHOULD add the client_metadata parameter to the Authorization Request. This enables the Wallet to assess the Verifier's capabilities, allowing it to transmit only the relevant capabilities through the wallet_metadata parameter in the Request URI POST request.
 	RequestURIMethod string `json:"request_uri_method,omitempty" bson:"request_uri_method,omitempty" validate:"omitempty,oneof=get post"`
 
-	// TransactionData OPTIONAL. Non-empty array of strings, where each string is a base64url-encoded JSON object that contains a typed parameter set with details about the transaction that the Verifier is requesting the End-User to authorize. See Section 8.4 for details. The Wallet MUST return an error if a request contains even one unrecognized transaction data type or transaction data not conforming to the respective type definition
-	TransactionData []TransactionData `json:"transaction_data,omitempty" bson:"transaction_data,omitempty" validate:"omitempty,dive,required"`
+	// TransactionData OPTIONAL. Array of base64url-encoded JSON objects with transaction details the Verifier requests the End-User to authorize (§8.4).
+	TransactionData []string `json:"transaction_data,omitempty" bson:"transaction_data,omitempty" validate:"omitempty,dive,required"`
 
 	// VerifierInfo OPTIONAL. A non-empty array of attestations about the Verifier relevant to the Credential Request. These attestations MAY include Verifier metadata, policies, trust status, or authorizations. Attestations are intended to support authorization decisions, inform Wallet policy enforcement, or enrich the End-User consent dialog.
 	VerifierInfo []VerifierInfo `json:"verifier_info,omitempty" bson:"verifier_info,omitempty" validate:"omitempty,dive,required"`
 
 	// ResponseURI REQUIRED when the Response Mode direct_post is used. The URL to which the Wallet MUST send the Authorization Response using an HTTP POST request as defined by the Response Mode direct_post. The Response URI receives all Authorization Response parameters as defined by the respective Response Type. When the response_uri parameter is present, the redirect_uri Authorization Request parameter MUST NOT be present. If the redirect_uri Authorization Request parameter is present when the Response Mode is direct_post, the Wallet MUST return an invalid_request Authorization Response error. The response_uri value MUST be a value that the client would be permitted to use as redirect_uri when following the rules defined in Section 5.9.
-	ResponseURI string `json:"response_uri,omitempty" uri:"response_uri" validate:"required"`
+	//
+	// Required for the direct_post modes (direct_post, direct_post.jwt)
+	// and ABSENT for the others. form_post answers to redirect_uri, as
+	// the field documentation above says; a dc_api request's
+	// response returns inside the browser call, and an ia_post request's
+	// goes back to the Authorization Challenge Endpoint it came from. A
+	// struct tag cannot express "required unless the mode is one of
+	// these", so the rule lives here and in the builders rather than in
+	// the tag.
+	//
+	// The tag said `required` for every mode until Interactive
+	// Authorization needed a request object without one. Note that this
+	// struct's tags are not currently exercised - nothing calls a
+	// validator on a RequestObject, which is also why ResponseType's
+	// `eq=code` has coexisted with builders that set "vp_token". That is
+	// a real gap and a separate one.
+	ResponseURI string `json:"response_uri,omitempty" uri:"response_uri" validate:"omitempty"`
+
+	// ExpectedOrigins OPTIONAL. The origins the Verifier expects the
+	// request to be presented at, which a wallet checks before answering
+	// (OpenID4VP 1.0 Appendix A.2, for requests in Digital Credentials
+	// API shape).
+	//
+	// For Interactive Authorization it carries exactly one entry, the
+	// derived Origin of the Authorization Challenge Endpoint, and it is
+	// one of the two defences against a malicious Authorization Server
+	// relaying another server's challenge (OpenID4VCI 1.1; the other is
+	// the per-format binding of the presentation itself).
+	ExpectedOrigins []string `json:"expected_origins,omitempty" bson:"expected_origins,omitempty" validate:"omitempty,dive,required"`
 }
 
 type VerifierInfo struct {
@@ -92,6 +124,32 @@ type Keys struct {
 	Keys []jwk.Key `json:"keys,omitempty" bson:"keys,omitempty" validate:"omitempty,dive"`
 }
 
+// UnmarshalJSON parses each key with jwk.ParseKey; the default json.Unmarshal
+// cannot pick a concrete type for the jwk.Key interface, so a Mongo cache
+// round-trip would otherwise return a Keys value with nil entries.
+func (k *Keys) UnmarshalJSON(data []byte) error {
+	var raw struct {
+		Keys []json.RawMessage `json:"keys,omitempty"`
+	}
+	if err := json.Unmarshal(data, &raw); err != nil {
+		return err
+	}
+	if len(raw.Keys) == 0 {
+		k.Keys = nil
+		return nil
+	}
+	parsed := make([]jwk.Key, 0, len(raw.Keys))
+	for i, entry := range raw.Keys {
+		key, err := jwk.ParseKey(entry)
+		if err != nil {
+			return fmt.Errorf("keys[%d]: %w", i, err)
+		}
+		parsed = append(parsed, key)
+	}
+	k.Keys = parsed
+	return nil
+}
+
 type JWK struct {
 	KTY string `json:"kty,omitempty" bson:"kty,omitempty" validate:"required,oneof=RSA EC OKP"`
 	X   string `json:"x,omitempty" bson:"x,omitempty" validate:"omitempty"`
@@ -105,11 +163,17 @@ type JWK struct {
 }
 
 type TransactionData struct {
-	// Type REQUIRED. String that identifies the type of transaction data. This value determines parameters that can be included in the transaction_data object. The specific values are out of scope for this specification. It is RECOMMENDED to use collision-resistant names for type values.
+	// Type REQUIRED. Collision-resistant identifier for the transaction data type.
 	Type string `json:"type,omitempty" bson:"type,omitempty" validate:"required"`
 
-	// CredentialIDS REQUIRED. Non-empty array of strings each referencing a Credential requested by the Verifier that can be used to authorize this transaction. The string matches the id field in the DCQL Credential Query. If there is more than one element in the array, the Wallet MUST use only one of the referenced Credentials for transaction authorization.
+	// CredentialIDS REQUIRED. Credential query IDs that can authorize this transaction.
 	CredentialIDS []string `json:"credential_ids,omitempty" bson:"credential_ids,omitempty" validate:"required,dive,required"`
+
+	// TransactionDataHashesAlg OPTIONAL in OpenID4VP 1.0 (Appendix B.3.3.1), REQUIRED by EC TS12 v1.0.1 section 4.2. An ARRAY of hash algorithm names, one of which the wallet MUST use for transaction_data_hashes. Absent means sha-256.
+	TransactionDataHashesAlg []string `json:"transaction_data_hashes_alg,omitempty" bson:"transaction_data_hashes_alg,omitempty"`
+
+	// Payload is the transaction details (EC TS12 section 4.2): a JSON object described by the schema of the transaction type. Left opaque here; see TS12PaymentPayload for the payment type.
+	Payload any `json:"payload,omitempty" bson:"payload,omitempty"`
 }
 
 // Base64Encode encodes the TransactionData struct into a base64 URL-encoded string.
@@ -125,4 +189,36 @@ func (t *TransactionData) Base64Encode() (string, error) {
 	}
 
 	return encoded, nil
+}
+
+// HashTransactionData computes base64url-encoded hashes of raw transaction data strings per OpenID4VP §8.4.
+func HashTransactionData(txData []string, hashAlg string) ([]string, error) {
+	h, err := newHash(hashAlg)
+	if err != nil {
+		return nil, err
+	}
+
+	hashes := make([]string, 0, len(txData))
+	for i, entry := range txData {
+		h.Reset()
+		if _, err := h.Write([]byte(entry)); err != nil {
+			return nil, fmt.Errorf("hashing transaction_data[%d]: %w", i, err)
+		}
+		hashes = append(hashes, base64.RawURLEncoding.EncodeToString(h.Sum(nil)))
+	}
+	return hashes, nil
+}
+
+// newHash returns a hash.Hash for the given algorithm name.
+func newHash(alg string) (hash.Hash, error) {
+	switch alg {
+	case "sha-256":
+		return sha256.New(), nil
+	case "sha-384":
+		return sha512.New384(), nil
+	case "sha-512":
+		return sha512.New(), nil
+	default:
+		return nil, fmt.Errorf("unsupported hash algorithm: %s", alg)
+	}
 }

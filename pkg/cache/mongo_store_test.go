@@ -2,85 +2,20 @@ package cache
 
 import (
 	"context"
-	"fmt"
-	"os/exec"
 	"testing"
 	"time"
 
+	"github.com/SUNET/vc/pkg/testsupport"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
-	"github.com/testcontainers/testcontainers-go"
-	"github.com/testcontainers/testcontainers-go/wait"
 	"go.mongodb.org/mongo-driver/v2/mongo"
-	"go.mongodb.org/mongo-driver/v2/mongo/options"
 )
-
-// isDockerAvailable checks if Docker is accessible
-func isDockerAvailable() bool {
-	dockerPath, err := exec.LookPath("docker")
-	if err != nil {
-		return false
-	}
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-
-	cmd := exec.CommandContext(ctx, dockerPath, "version") // #nosec G204
-	return cmd.Run() == nil
-}
 
 // startMongoContainer spins up a throwaway MongoDB via testcontainers and
 // returns a connected *mongo.Client plus a cleanup function.
 func startMongoContainer(t *testing.T) (*mongo.Client, func()) {
 	t.Helper()
-
-	if !isDockerAvailable() {
-		t.Skip("Skipping test: Docker is not available")
-	}
-
-	ctx, cancel := context.WithTimeout(t.Context(), 120*time.Second)
-
-	req := testcontainers.ContainerRequest{
-		Image:        "mongo:7",
-		ExposedPorts: []string{"27017/tcp"},
-		WaitingFor:   wait.ForLog("Waiting for connections"),
-	}
-
-	container, err := testcontainers.GenericContainer(ctx, testcontainers.GenericContainerRequest{
-		ContainerRequest: req,
-		Started:          true,
-	})
-	if err != nil {
-		cancel()
-		t.Fatalf("Failed to start MongoDB container: %v", err)
-	}
-
-	mappedPort, err := container.MappedPort(ctx, "27017")
-	if err != nil {
-		cancel()
-		t.Fatalf("Failed to get mapped port: %v", err)
-	}
-
-	host, err := container.Host(ctx)
-	if err != nil {
-		cancel()
-		t.Fatalf("Failed to get container host: %v", err)
-	}
-
-	uri := fmt.Sprintf("mongodb://%s:%s", host, mappedPort.Port())
-	t.Logf("MongoDB container started at %s", uri)
-
-	client, err := mongo.Connect(options.Client().ApplyURI(uri))
-	if err != nil {
-		cancel()
-		t.Fatalf("Failed to connect to MongoDB: %v", err)
-	}
-
-	cleanup := func() {
-		client.Disconnect(ctx)   // #nosec G104
-		container.Terminate(ctx) // #nosec G104
-		cancel()
-	}
-
+	_, client, cleanup := testsupport.StartMongoContainer(t)
 	return client, cleanup
 }
 
@@ -122,9 +57,12 @@ func TestNewMongoStore_NilClient(t *testing.T) {
 	assert.Contains(t, err.Error(), "mongo client cannot be nil")
 }
 
-// TestMongoStore_DuplicateSessionID verifies that saving two docs with the same
-// session_id fails thanks to the unique index.
-func TestMongoStore_DuplicateSessionID(t *testing.T) {
+// TestMongoStore_SaveOverwritesExistingSessionID verifies that Save on an
+// already-stored session_id replaces the document rather than failing on the
+// unique index. This matches MemoryStore.Save semantics and lets callers
+// (e.g. VerificationDirectPost persisting a completion marker) use Save as
+// an upsert on a previously-saved context.
+func TestMongoStore_SaveOverwritesExistingSessionID(t *testing.T) {
 	client, cleanup := startMongoContainer(t)
 	defer cleanup()
 
@@ -135,8 +73,11 @@ func TestMongoStore_DuplicateSessionID(t *testing.T) {
 	require.NoError(t, store.Save(ctx, doc))
 
 	dup := &AuthorizationContext{SessionID: "dup-1", Code: "c2"}
-	err := store.Save(ctx, dup)
-	assert.Error(t, err, "expected duplicate key error")
+	require.NoError(t, store.Save(ctx, dup))
+
+	result, err := store.GetByID(ctx, "dup-1")
+	require.NoError(t, err)
+	assert.Equal(t, "c2", result.Code, "second Save should overwrite")
 }
 
 // TestMongoStore_CreatedAtAutoPopulated verifies Save fills in CreatedAt.
@@ -215,8 +156,8 @@ func TestMongoStore_SetAuthenticSourceNotFound(t *testing.T) {
 	assert.ErrorIs(t, err, ErrNoDocuments)
 }
 
-// TestMongoStore_SetIdentifier runs the full SetIdentifier flow.
-func TestMongoStore_SetIdentifier(t *testing.T) {
+// TestMongoStore_SetAuthenticSourcePersonID runs the full SetAuthenticSourcePersonID flow.
+func TestMongoStore_SetAuthenticSourcePersonID(t *testing.T) {
 	client, cleanup := startMongoContainer(t)
 	defer cleanup()
 
@@ -226,22 +167,22 @@ func TestMongoStore_SetIdentifier(t *testing.T) {
 	doc := &AuthorizationContext{SessionID: "id-1", RequestURI: "https://example.com/r"}
 	require.NoError(t, store.Save(ctx, doc))
 
-	require.NoError(t, store.SetIdentifier(ctx, &AuthorizationContext{SessionID: "id-1"}, "alice-id"))
+	require.NoError(t, store.SetAuthenticSourcePersonID(ctx, &AuthorizationContext{SessionID: "id-1"}, "alice-id"))
 
 	result, err := store.GetByID(ctx, "id-1")
 	require.NoError(t, err)
-	assert.Equal(t, "alice-id", result.Identifier)
+	assert.Equal(t, "alice-id", result.AuthenticSourcePersonID)
 }
 
-// TestMongoStore_SetIdentifierNotFound verifies SetIdentifier on missing doc.
-func TestMongoStore_SetIdentifierNotFound(t *testing.T) {
+// TestMongoStore_SetAuthenticSourcePersonIDNotFound verifies SetAuthenticSourcePersonID on missing doc.
+func TestMongoStore_SetAuthenticSourcePersonIDNotFound(t *testing.T) {
 	client, cleanup := startMongoContainer(t)
 	defer cleanup()
 
 	store := newMongoTestStore(t, client, "identity_nf")
 	ctx := t.Context()
 
-	err := store.SetIdentifier(ctx, &AuthorizationContext{SessionID: "nope"}, "ghost-id")
+	err := store.SetAuthenticSourcePersonID(ctx, &AuthorizationContext{SessionID: "nope"}, "ghost-id")
 	assert.ErrorIs(t, err, ErrNoDocuments)
 }
 
@@ -334,36 +275,10 @@ func TestMongoStore_GetEmptyQuery(t *testing.T) {
 
 // TestNewMongoStore_ViaContainer verifies NewMongoStore creates a working MongoStore.
 func TestNewMongoStore_ViaContainer(t *testing.T) {
-	if !isDockerAvailable() {
-		t.Skip("Skipping test: Docker is not available")
-	}
-	ctx, cancel := context.WithTimeout(t.Context(), 120*time.Second)
-	defer cancel()
+	_, client, cleanup := testsupport.StartMongoContainer(t)
+	defer cleanup()
 
-	req := testcontainers.ContainerRequest{
-		Image:        "mongo:7",
-		ExposedPorts: []string{"27017/tcp"},
-		WaitingFor:   wait.ForLog("Waiting for connections"),
-	}
-
-	container, err := testcontainers.GenericContainer(ctx, testcontainers.GenericContainerRequest{
-		ContainerRequest: req,
-		Started:          true,
-	})
-	require.NoError(t, err)
-	defer container.Terminate(ctx)
-
-	mappedPort, err := container.MappedPort(ctx, "27017")
-	require.NoError(t, err)
-	host, err := container.Host(ctx)
-	require.NoError(t, err)
-
-	uri := fmt.Sprintf("mongodb://%s:%s", host, mappedPort.Port())
-
-	client, err := mongo.Connect(options.Client().ApplyURI(uri))
-	require.NoError(t, err)
-
-	store, err := NewMongoStore(ctx, client, "test_factory", "auth_ctx", 5*time.Minute)
+	store, err := NewMongoStore(t.Context(), client, "test_factory", "auth_ctx", 5*time.Minute)
 	require.NoError(t, err)
 	require.NotNil(t, store)
 }

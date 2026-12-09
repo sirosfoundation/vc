@@ -141,7 +141,7 @@ func (c *CompositeRegistry) Evaluate(ctx context.Context, req *authzen.Evaluatio
 			defer wg.Done()
 
 			startTime := time.Now()
-			resp, err := registry.Evaluate(timeoutCtx, req)
+			resp, err := evaluateRecovering(timeoutCtx, registry, req)
 			duration := time.Since(startTime)
 
 			results <- compositeResult{
@@ -174,7 +174,12 @@ func (c *CompositeRegistry) applyLogic(results []compositeResult) *authzen.Evalu
 	// Count agreements and build details
 	var agreedCount, disagreedCount, errorCount int
 	var agreedRegistries, disagreedRegistries []string
+	var positive []*authzen.EvaluationResponse
 	var details []map[string]interface{}
+	// incomplete is set when a child failed or itself reports an incomplete
+	// result (nested composites), so callers can tell a denial that can change
+	// when a registry recovers from one that is final until a list changes.
+	incomplete := false
 
 	for _, r := range results {
 		info := r.registry.Info()
@@ -184,6 +189,9 @@ func (c *CompositeRegistry) applyLogic(results []compositeResult) *authzen.Evalu
 			"duration_ms": r.duration.Milliseconds(),
 		}
 
+		if r.err != nil || r.response == nil || responseIncomplete(r.response) {
+			incomplete = true
+		}
 		if r.err != nil {
 			errorCount++
 			detail["error"] = r.err.Error()
@@ -191,6 +199,7 @@ func (c *CompositeRegistry) applyLogic(results []compositeResult) *authzen.Evalu
 			disagreedRegistries = append(disagreedRegistries, info.Name)
 		} else if r.response != nil && r.response.Decision {
 			agreedCount++
+			positive = append(positive, r.response)
 			detail["decision"] = true
 			agreedRegistries = append(agreedRegistries, info.Name)
 		} else {
@@ -216,6 +225,10 @@ func (c *CompositeRegistry) applyLogic(results []compositeResult) *authzen.Evalu
 		"agreed_registries":    agreedRegistries,
 		"disagreed_registries": disagreedRegistries,
 		"details":              details,
+	}
+
+	if incomplete {
+		reason["incomplete"] = true
 	}
 
 	switch c.operator {
@@ -248,12 +261,18 @@ func (c *CompositeRegistry) applyLogic(results []compositeResult) *authzen.Evalu
 		reason["error"] = fmt.Sprintf("unknown operator: %s", c.operator)
 	}
 
-	return &authzen.EvaluationResponse{
+	resp := &authzen.EvaluationResponse{
 		Decision: decision,
 		Context: &authzen.EvaluationResponseContext{
 			Reason: reason,
 		},
 	}
+	// Every identifier was verified by a child that returned true; carry them
+	// through when the composite as a whole allows (AND: all children, OR,
+	// MAJORITY and QUORUM: the agreeing ones).
+	mergeVerifierIDs(resp, positive)
+	mergeDisplayName(resp, positive)
+	return resp
 }
 
 // SupportedResourceTypes returns the union of all child registry resource types

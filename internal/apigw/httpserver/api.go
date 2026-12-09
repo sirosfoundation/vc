@@ -7,6 +7,7 @@ import (
 	"github.com/SUNET/vc/internal/apigw/apiv1"
 	"github.com/SUNET/vc/internal/gen/status/apiv1_status"
 	cache "github.com/SUNET/vc/pkg/cache"
+	"github.com/SUNET/vc/pkg/mdoc"
 	"github.com/SUNET/vc/pkg/model"
 	"github.com/SUNET/vc/pkg/oauth2"
 	"github.com/SUNET/vc/pkg/openid4vci"
@@ -29,6 +30,7 @@ type Apiv1 interface {
 	DatastoreReplace(ctx context.Context, req *vcclient.UploadRequest) error
 	DatastoreSearch(ctx context.Context, req *apiv1.DatastoreSearchRequest) (*apiv1.DatastoreSearchReply, error)
 	DatastoreBulkUpload(ctx context.Context, req *apiv1.DatastoreBulkUploadRequest) (*apiv1.DatastoreBulkUploadReply, error)
+	DatastorePreAuthOffer(ctx context.Context, req *apiv1.DatastorePreAuthOfferRequest) (*apiv1.DatastorePreAuthOfferReply, error)
 
 	// identity mapping endpoints
 	IdentityMappingCreate(ctx context.Context, req *apiv1.IdentityMappingCreateRequest) (*apiv1.IdentityMappingCreateReply, error)
@@ -49,9 +51,13 @@ type Apiv1 interface {
 	VCIDeferredCredential(ctx context.Context, req *openid4vci.DeferredCredentialRequest) (*openid4vci.CredentialResponse, error)
 	VCINotification(ctx context.Context, req *openid4vci.NotificationRequest) error
 	VCIMetadata(ctx context.Context) (*openid4vci.CredentialIssuerMetadataParameters, error)
+	GetIACAs(ctx context.Context) (*apiv1.GetIACAsResponse, error)
 
 	// OAuth endpoints
 	OAuthPar(ctx context.Context, req *openid4vci.PARRequest) (*openid4vci.ParResponse, error)
+	OAuthAuthorizationChallenge(ctx context.Context, req *apiv1.AuthorizationChallengeRequest) (*apiv1.AuthorizationChallengeResponse, error)
+	PrepareIssuance(ctx context.Context, req *apiv1.PrepareIssuanceRequest) (*apiv1.PrepareIssuanceReply, error)
+	IssuanceStatus(ctx context.Context, req *apiv1.IssuanceStatusRequest) (*apiv1.IssuanceStatusReply, error)
 	OAuthAuthorize(ctx context.Context, req *openid4vci.AuthorizeRequest) (*openid4vci.AuthorizationResponse, error)
 	OAuthAuthorizationConsent(ctx context.Context, req *apiv1.OauthAuthorizationConsentRequest) (*apiv1.OAuthAuthorizationConsentResponse, error)
 	OAuthAuthorizationConsentCallback(ctx context.Context, req *apiv1.OauthAuthorizationConsentCallbackRequest) (*apiv1.OAuthAuthorizationConsentCallbackResponse, error)
@@ -59,6 +65,7 @@ type Apiv1 interface {
 	OAuthMetadata(ctx context.Context) (*oauth2.AuthorizationServerMetadata, error)
 	JWKS(ctx context.Context) (*apiv1.JWKSResponse, error)
 	SDJWTVCIssuerMetadata(ctx context.Context) (*apiv1.SDJWTVCIssuerMetadataResponse, error)
+	OpenIDFederationEntityConfig(ctx context.Context) (*apiv1.OpenIDFederationEntityConfigReply, error)
 
 	// verification endpoints
 	VerificationRequestObject(ctx context.Context, req *apiv1.VerificationRequestObjectRequest) (string, error)
@@ -70,6 +77,7 @@ type Apiv1 interface {
 
 	// metadata endpoints
 	GetVCTMFromScope(ctx context.Context, req *apiv1.GetVCTMFromScopeRequest) (*sdjwtvc.VCTM, error)
+	GetMDDLFromScope(ctx context.Context, req *apiv1.GetMDDLFromScopeRequest) (*mdoc.MDDLSchema, error)
 	SVGTemplateReply(ctx context.Context, req *apiv1.SVGTemplateRequest) (*vcclient.SVGTemplateReply, error)
 	TypeMetadata(ctx context.Context, req *apiv1.TypeMetadataRequest) (json.RawMessage, error)
 
@@ -92,4 +100,8 @@ type Apiv1 interface {
 
 	// health
 	Health(ctx context.Context, req *apiv1_status.StatusRequest) (*apiv1_status.StatusReply, error)
+
+	// dashboard
+	Dashboard(ctx context.Context) (*apiv1.DashboardReply, error)
+	DashboardProxy(ctx context.Context, target string) (*apiv1.DashboardProxyReply, error)
 }

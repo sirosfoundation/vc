@@ -147,7 +147,7 @@ func TestNewDeviceAuthBuilder(t *testing.T) {
 
 func TestDeviceAuthBuilder_WithSessionTranscript(t *testing.T) {
 	builder := NewDeviceAuthBuilder(DocType)
-	transcript := []byte("test session transcript")
+	transcript := testSessionTranscript()
 
 	result := builder.WithSessionTranscript(transcript)
 
@@ -219,7 +219,7 @@ func TestDeviceAuthBuilder_Build_Signature(t *testing.T) {
 		t.Fatalf("failed to generate key: %v", err)
 	}
 
-	transcript := []byte("test session transcript")
+	transcript := testSessionTranscript()
 
 	builder := NewDeviceAuthBuilder(DocType).
 		WithSessionTranscript(transcript).
@@ -255,7 +255,7 @@ func TestDeviceAuthBuilder_Build_MAC(t *testing.T) {
 	sessionKey := make([]byte, 32)
 	rand.Read(sessionKey)
 
-	transcript := []byte("test session transcript")
+	transcript := testSessionTranscript()
 
 	builder := NewDeviceAuthBuilder(DocType).
 		WithSessionTranscript(transcript).
@@ -295,7 +295,7 @@ func TestDeviceAuthBuilder_Build_MissingTranscript(t *testing.T) {
 }
 
 func TestDeviceAuthBuilder_Build_MissingKey(t *testing.T) {
-	transcript := []byte("test session transcript")
+	transcript := testSessionTranscript()
 
 	builder := NewDeviceAuthBuilder(DocType).
 		WithSessionTranscript(transcript)
@@ -308,7 +308,7 @@ func TestDeviceAuthBuilder_Build_MissingKey(t *testing.T) {
 
 func TestDeviceAuthBuilder_Build_WithNameSpaces(t *testing.T) {
 	deviceKey, _ := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
-	transcript := []byte("test session transcript")
+	transcript := testSessionTranscript()
 
 	builder := NewDeviceAuthBuilder(DocType).
 		WithSessionTranscript(transcript).
@@ -327,7 +327,7 @@ func TestDeviceAuthBuilder_Build_WithNameSpaces(t *testing.T) {
 }
 
 func TestNewDeviceAuthVerifier(t *testing.T) {
-	transcript := []byte("test session transcript")
+	transcript := testSessionTranscript()
 
 	verifier := NewDeviceAuthVerifier(transcript, DocType)
 
@@ -342,7 +342,7 @@ func TestDeviceAuthVerifier_VerifySignature(t *testing.T) {
 		t.Fatalf("failed to generate key: %v", err)
 	}
 
-	transcript := []byte("test session transcript")
+	transcript := testSessionTranscript()
 
 	// Build device auth
 	builder := NewDeviceAuthBuilder(DocType).
@@ -366,7 +366,7 @@ func TestDeviceAuthVerifier_VerifySignature_WrongKey(t *testing.T) {
 	deviceKey, _ := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 	wrongKey, _ := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 
-	transcript := []byte("test session transcript")
+	transcript := testSessionTranscript()
 
 	// Build device auth
 	builder := NewDeviceAuthBuilder(DocType).
@@ -387,7 +387,7 @@ func TestDeviceAuthVerifier_VerifyMAC(t *testing.T) {
 	sessionKey := make([]byte, 32)
 	rand.Read(sessionKey)
 
-	transcript := []byte("test session transcript")
+	transcript := testSessionTranscript()
 
 	// Build device auth with MAC
 	builder := NewDeviceAuthBuilder(DocType).
@@ -413,7 +413,7 @@ func TestDeviceAuthVerifier_VerifyMAC_WrongKey(t *testing.T) {
 	wrongKey := make([]byte, 32)
 	rand.Read(wrongKey)
 
-	transcript := []byte("test session transcript")
+	transcript := testSessionTranscript()
 
 	// Build device auth with MAC
 	builder := NewDeviceAuthBuilder(DocType).
@@ -431,7 +431,7 @@ func TestDeviceAuthVerifier_VerifyMAC_WrongKey(t *testing.T) {
 }
 
 func TestDeviceAuthVerifier_VerifySignature_NoSignature(t *testing.T) {
-	transcript := []byte("test session transcript")
+	transcript := testSessionTranscript()
 
 	deviceSigned := &DeviceSignedMdoc{
 		NameSpaces: []byte{},
@@ -446,7 +446,7 @@ func TestDeviceAuthVerifier_VerifySignature_NoSignature(t *testing.T) {
 }
 
 func TestDeviceAuthVerifier_VerifyMAC_NoMAC(t *testing.T) {
-	transcript := []byte("test session transcript")
+	transcript := testSessionTranscript()
 
 	deviceSigned := &DeviceSignedMdoc{
 		NameSpaces: []byte{},
@@ -473,18 +473,13 @@ func TestExtractDeviceKeyFromMSO(t *testing.T) {
 		t.Fatalf("failed to create COSE key: %v", err)
 	}
 
-	keyBytes, err := coseKey.Bytes()
-	if err != nil {
-		t.Fatalf("failed to encode COSE key: %v", err)
-	}
-
 	// Create MSO with device key
 	mso := &MobileSecurityObject{
 		Version:         "1.0",
 		DigestAlgorithm: "SHA-256",
 		DocType:         DocType,
 		DeviceKeyInfo: DeviceKeyInfo{
-			DeviceKey: keyBytes,
+			DeviceKey: *coseKey,
 		},
 	}
 
@@ -521,6 +516,30 @@ func TestExtractDeviceKeyFromMSO_NoDeviceKey(t *testing.T) {
 	_, err := ExtractDeviceKeyFromMSO(mso)
 	if err == nil {
 		t.Error("ExtractDeviceKeyFromMSO() should fail with no device key")
+	}
+}
+
+// TestExtractDeviceKeyFromMSO_EC2MissingY guards against a partially-present
+// EC2 device key (X set, Y empty) slipping through as "present". Without the
+// Kty-aware check, toECDSAPublicKey would happily produce a public key with
+// Y=0 (big.Int.SetBytes(nil) == 0), and the caller wouldn't see a clear
+// "key missing" error until signature verification failed downstream for an
+// unrelated-looking reason.
+func TestExtractDeviceKeyFromMSO_EC2MissingY(t *testing.T) {
+	mso := &MobileSecurityObject{
+		Version: "1.0",
+		DeviceKeyInfo: DeviceKeyInfo{
+			DeviceKey: COSEKey{
+				Kty: KeyTypeEC2,
+				Crv: CurveP256,
+				X:   []byte{0x01, 0x02, 0x03},
+			},
+		},
+	}
+
+	_, err := ExtractDeviceKeyFromMSO(mso)
+	if err == nil {
+		t.Error("ExtractDeviceKeyFromMSO() should fail when EC2 key is missing Y")
 	}
 }
 
@@ -642,7 +661,6 @@ func TestVerifier_VerifyDeviceAuth_Signature(t *testing.T) {
 	if err != nil {
 		t.Fatalf("failed to create device COSE key: %v", err)
 	}
-	deviceKeyBytes, _ := deviceCOSEKey.Bytes()
 
 	// Create MSO
 	mso := &MobileSecurityObject{
@@ -650,7 +668,7 @@ func TestVerifier_VerifyDeviceAuth_Signature(t *testing.T) {
 		DigestAlgorithm: "SHA-256",
 		DocType:         DocType,
 		DeviceKeyInfo: DeviceKeyInfo{
-			DeviceKey: deviceKeyBytes,
+			DeviceKey: *deviceCOSEKey,
 		},
 		ValidityInfo: ValidityInfo{
 			Signed:         time.Now(),
@@ -717,11 +735,10 @@ func TestVerifier_VerifyDeviceAuth_NoDeviceAuth(t *testing.T) {
 	// Create minimal MSO
 	deviceKey, _ := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 	deviceCOSEKey, _ := NewCOSEKeyFromECDSA(&deviceKey.PublicKey)
-	deviceKeyBytes, _ := deviceCOSEKey.Bytes()
 
 	mso := &MobileSecurityObject{
 		DeviceKeyInfo: DeviceKeyInfo{
-			DeviceKey: deviceKeyBytes,
+			DeviceKey: *deviceCOSEKey,
 		},
 	}
 
@@ -748,11 +765,10 @@ func TestVerifier_VerifyDeviceAuth_WrongKey(t *testing.T) {
 
 	// Create MSO with WRONG key (not the one used to sign)
 	wrongCOSEKey, _ := NewCOSEKeyFromECDSA(&wrongKey.PublicKey)
-	wrongKeyBytes, _ := wrongCOSEKey.Bytes()
 
 	mso := &MobileSecurityObject{
 		DeviceKeyInfo: DeviceKeyInfo{
-			DeviceKey: wrongKeyBytes,
+			DeviceKey: *wrongCOSEKey,
 		},
 	}
 
@@ -807,11 +823,10 @@ func TestVerifier_VerifyDeviceAuth_MACRequiresSessionKey(t *testing.T) {
 	// Create MSO
 	deviceKey, _ := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 	deviceCOSEKey, _ := NewCOSEKeyFromECDSA(&deviceKey.PublicKey)
-	deviceKeyBytes, _ := deviceCOSEKey.Bytes()
 
 	mso := &MobileSecurityObject{
 		DeviceKeyInfo: DeviceKeyInfo{
-			DeviceKey: deviceKeyBytes,
+			DeviceKey: *deviceCOSEKey,
 		},
 	}
 
@@ -963,10 +978,11 @@ func TestVerifier_VerifyDeviceAuth_InvalidDeviceKey(t *testing.T) {
 		nil,
 	)
 
-	// Create MSO with invalid device key bytes
+	// Create MSO with an absent device key (zero-value COSEKey - no X
+	// coordinate) - ExtractDeviceKeyFromMSO's "not present" check catches this.
 	mso := &MobileSecurityObject{
 		DeviceKeyInfo: DeviceKeyInfo{
-			DeviceKey: []byte{0x01, 0x02, 0x03}, // Invalid CBOR
+			DeviceKey: COSEKey{},
 		},
 	}
 
@@ -998,4 +1014,23 @@ func TestVerifier_VerifyDeviceAuth_InvalidDeviceKey(t *testing.T) {
 	if err == nil {
 		t.Error("VerifyDeviceAuth() should fail with invalid device key")
 	}
+}
+
+// testSessionTranscript returns a structurally valid SessionTranscript.
+//
+// It has to be real CBOR now: DeviceAuthentication embeds the transcript as
+// a CBOR ITEM (ISO 18013-5 9.1.3.4), so a plain string - which these tests
+// used to pass - produces a structure no conformant reader can verify, and
+// is refused rather than wrapped in a byte string as it silently was before.
+func testSessionTranscript() []byte {
+	encoder, err := NewCBOREncoder()
+	if err != nil {
+		panic(err)
+	}
+	// SessionTranscript = [DeviceEngagementBytes/null, EReaderKeyBytes/null, Handover]
+	transcript, err := encoder.Marshal([]any{nil, nil, "test-handover"})
+	if err != nil {
+		panic(err)
+	}
+	return transcript
 }

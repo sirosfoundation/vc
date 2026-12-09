@@ -7,6 +7,8 @@ import (
 	"time"
 
 	"github.com/SUNET/vc/pkg/cache"
+	"github.com/SUNET/vc/pkg/credential"
+	"github.com/SUNET/vc/pkg/credential/primitives"
 	"github.com/SUNET/vc/pkg/crypto"
 	"github.com/SUNET/vc/pkg/model"
 	"github.com/SUNET/vc/pkg/openid4vci"
@@ -149,31 +151,79 @@ func (s *Service) endpointSAMLACS(ctx context.Context, c *gin.Context) (any, err
 		}
 	}()
 
-	// Build transformer from config
-	transformer, err := s.authProviders.SAML().BuildTransformer()
+	// Build mapper from config
+	mapper, err := s.authProviders.SAML().BuildAttributeMapper()
 	if err != nil {
-		span.SetStatus(codes.Error, "transformer creation failed")
-		return nil, fmt.Errorf("failed to create transformer: %w", err)
+		span.SetStatus(codes.Error, "mapper creation failed")
+		return nil, fmt.Errorf("failed to create mapper: %w", err)
 	}
 
-	// Convert SAML attributes (map[string][]string) to map[string]any
-	// Take the first value from each attribute array
+	// Convert SAML attributes (map[string][]string) to map[string]any.
+	// Preserve the full slice when the assertion released more than one value
+	// for the same attribute so mappings with `as_array: true` (or per-element
+	// transforms like country_alpha2) don't lose values. The mapper
+	// collapses to first-value with a warning for non-array claims.
 	samlAttrs := make(map[string]any)
 	for key, values := range assertion.Attributes {
-		if len(values) > 1 {
-			s.log.Warn("SAML attribute has multiple values, using first",
-				"attribute", key, "count", len(values))
-		}
-		if len(values) > 0 {
-			samlAttrs[key] = values[0] // Use first value
+		switch len(values) {
+		case 0:
+			continue
+		case 1:
+			samlAttrs[key] = values[0]
+		default:
+			samlAttrs[key] = append([]string(nil), values...)
 		}
 	}
 
-	// Transform SAML attributes to credential claims using the generic transformer
-	claims, err := transformer.TransformClaims(samlAttrs)
+	// Log the raw attribute Names the IdP released (keys only, no values, no PII)
+	// so operators can tell whether an empty claim set is caused by a release-policy
+	// issue at the IdP or by an OID mismatch in our attribute_mapping.
+	rawAttrNames := make([]string, 0, len(assertion.Attributes))
+	for k := range assertion.Attributes {
+		rawAttrNames = append(rawAttrNames, k)
+	}
+	s.log.Info("SAML ACS: raw assertion attributes",
+		"count", len(rawAttrNames),
+		"names", rawAttrNames,
+		"has_nameid", assertion.NameID != "")
+
+	// Transform SAML attributes to credential claims using the generic mapper
+	claims, err := mapper.Apply(samlAttrs)
 	if err != nil {
 		span.SetStatus(codes.Error, err.Error())
 		return nil, err
+	}
+
+	// Apply the credential type's derivations (from data_sources.<*>.<scope>.derivations)
+	// after rename+select and before identity resolution so downstream code sees
+	// canonicalised values. Resolve derivations against the actual SAML-backed
+	// data source, so a scope also present in (say) datastore does not inherit
+	// its rules here.
+	credSourceForDerivs, dsErr := s.cfg.APIGW.DataSources.ResolveDataSource(session.CredentialType, model.AuthProviderSAML)
+	if dsErr != nil {
+		span.SetStatus(codes.Error, dsErr.Error())
+		return nil, fmt.Errorf("SAML data source resolution failed: %w", dsErr)
+	}
+	// Only assertion scopes derive the credential document from the SAML
+	// assertion itself. For datastore and external_api the credential is
+	// fetched later and VCICredential runs the source's derivations against
+	// that document; applying them here against the SAML identity can
+	// transform lookup claims prematurely or fail the login when the
+	// assertion simply does not carry a source-only input (e.g. a birthdate
+	// that only the external API returns).
+	// The claims the scope's openings read, taken before derivations change
+	// them: they travel beside the document to issuance.
+	var openingClaims map[string]any
+	if credSourceForDerivs.DataSource == model.DataSourceAssertion {
+		if derivs := s.cfg.APIGW.DataSources.DerivationsForSource(session.CredentialType, credSourceForDerivs.DataSource); len(derivs) > 0 {
+			openingClaims = primitives.OpeningInputs(derivs, claims)
+			derived, replaced, derr := credential.ApplyDerivationsReplacing(derivs, claims, time.Now(), nil)
+			if derr != nil {
+				span.SetStatus(codes.Error, derr.Error())
+				return nil, fmt.Errorf("SAML derivations failed: %w", derr)
+			}
+			credential.MergeDerived(claims, derived, replaced)
+		}
 	}
 
 	claimKeys := make([]string, 0, len(claims))
@@ -213,11 +263,21 @@ func (s *Service) endpointSAMLACS(ctx context.Context, c *gin.Context) (any, err
 			}
 		} else {
 			// Assertion: store the transformed claims directly as a document
+			defaults, derr := s.cfg.APIGW.DataSources.Assertion.Scopes[session.CredentialType].ResolveDefaults(time.Now())
+			if derr != nil {
+				span.SetStatus(codes.Error, "assertion defaults resolve failed")
+				return nil, fmt.Errorf("failed to resolve assertion defaults: %w", derr)
+			}
+			if err := credential.MergeDefaults(claims, defaults); err != nil {
+				span.SetStatus(codes.Error, "assertion defaults merge failed")
+				return nil, fmt.Errorf("failed to merge assertion defaults: %w", err)
+			}
 			doc := &model.CompleteDocument{
 				Meta: &model.MetaData{
 					AuthenticSource: session.IDPEntityID,
 				},
-				DocumentData: claims,
+				DocumentData:  claims,
+				OpeningClaims: openingClaims,
 			}
 			docs := map[string]*model.CompleteDocument{
 				session.IDPEntityID: doc,
@@ -230,7 +290,7 @@ func (s *Service) endpointSAMLACS(ctx context.Context, c *gin.Context) (any, err
 		}
 
 		// Resolve the authenticated identifier for registry (applies to all flows).
-		if authCtx.Identifier == "" {
+		if authCtx.AuthenticSourcePersonID == "" {
 			var resolveErr error
 			// For assertion: pre-transform fallbacks are raw SAML attrs and NameID.
 			var fallbacks []string
@@ -240,7 +300,7 @@ func (s *Service) endpointSAMLACS(ctx context.Context, c *gin.Context) (any, err
 			if assertion.NameID != "" {
 				fallbacks = append(fallbacks, assertion.NameID)
 			}
-			authCtx.Identifier, resolveErr = s.apiv1.ResolveVCIIdentifier(ctx, authCtx, claims, fallbacks...)
+			authCtx.AuthenticSourcePersonID, resolveErr = s.apiv1.ResolveVCIIdentifier(ctx, authCtx, claims, fallbacks...)
 			if resolveErr != nil {
 				span.SetStatus(codes.Error, "identifier resolution failed")
 				return nil, fmt.Errorf("failed to resolve identifier for VCI session %s: %w", session.VCISessionID, resolveErr)
@@ -251,7 +311,7 @@ func (s *Service) endpointSAMLACS(ctx context.Context, c *gin.Context) (any, err
 			return nil, fmt.Errorf("failed to update identifier on auth context: %w", updateErr)
 		}
 		s.log.Info("SAML ACS: identifier resolved",
-			"vci_session_id", session.VCISessionID, "identifier", authCtx.Identifier)
+			"vci_session_id", session.VCISessionID, "identifier", authCtx.AuthenticSourcePersonID)
 
 		// Clean up SAML session (clear err so defer doesn't double-delete)
 		err = nil
@@ -282,27 +342,65 @@ func (s *Service) endpointSAMLACS(ctx context.Context, c *gin.Context) (any, err
 		return nil, fmt.Errorf("failed to generate nonce: %w", nonceErr)
 	}
 
-	identifier, resolveErr := s.apiv1.ResolveIdentifier(ctx, session.IDPEntityID, claims)
+	// Resolve the data source first so we don't merge assertion-only defaults
+	// into a document belonging to a datastore or external-API source, and so
+	// identity resolution below uses the scope's configured identity-mapping
+	// namespace (authentic_source) rather than the IdP entity ID. Mirrors the
+	// OIDC standalone path.
+	credSource, credSourceErr := s.cfg.APIGW.DataSources.ResolveDataSource(session.CredentialType, string(model.AuthProviderSAML))
+	if credSourceErr != nil {
+		s.log.Debug("standalone SAML: could not resolve data source", "error", credSourceErr)
+	}
+
+	// Resolve the identity against the scope's configured authentic_source
+	// namespace, falling back to the IdP entity ID only when the scope did not
+	// configure one (e.g. assertion scopes).
+	authenticSource := session.IDPEntityID
+	if credSource.AuthenticSource != "" {
+		authenticSource = credSource.AuthenticSource
+	}
+	identifier, resolveErr := s.apiv1.ResolveIdentifier(ctx, authenticSource, claims)
 	if resolveErr != nil {
 		s.log.Debug("standalone SAML: could not resolve identifier", "error", resolveErr)
 	}
 
+	// Fail fast if we have neither an identifier nor a resolved data source —
+	// a credential offer created without either cannot be redeemed. Mirrors
+	// the OIDC standalone path.
+	if identifier == "" && credSourceErr != nil {
+		span.SetStatus(codes.Error, "cannot create credential offer without identifier or data source")
+		return nil, fmt.Errorf("failed to resolve data source for credential type %q: %w (identifier error: %v)", session.CredentialType, credSourceErr, resolveErr)
+	}
+
+	// Fail fast if the data source requires an identifier but none was resolved.
+	if identifier == "" && credSourceErr == nil && credSource.DataSource != model.DataSourceAssertion {
+		span.SetStatus(codes.Error, "data source requires identifier but none was resolved")
+		return nil, fmt.Errorf("data source %q for credential type %q requires an identifier", credSource.DataSource, session.CredentialType)
+	}
+
+	// AuthorizationDetails is intentionally left empty here, mirroring the
+	// OIDC standalone pre-auth path in handlers_oidcrp.go: if set, the token
+	// endpoint reflects it back with credential_identifiers added, which per
+	// OID4VCI then requires the wallet to use credential_identifier in the
+	// credential request. The EUDI reference wallet does not build
+	// identifier-scoped requests and aborts; leaving this empty lets the
+	// wallet fall back to credential_configuration_id, which the token
+	// endpoint and CredentialRequest.Validate already handle.
 	authCtx := &cache.AuthorizationContext{
-		SessionID:    preAuthCode,
-		Code:         preAuthCode,
-		Status:       "code_issued",
-		CreatedAt:    time.Now(),
-		ExpiresAt:    time.Now().Add(5 * time.Minute).Unix(),
-		Scopes:       []string{session.CredentialType},
-		Nonce:        nonce,
-		AuthProvider: model.AuthProviderSAML,
-		Identifier:   identifier,
-		AuthorizationDetails: []openid4vci.AuthorizationDetailsParameter{
-			{
-				Type:                      "openid_credential",
-				CredentialConfigurationID: session.CredentialType,
-			},
-		},
+		SessionID:               preAuthCode,
+		Code:                    preAuthCode,
+		Status:                  "code_issued",
+		CreatedAt:               time.Now(),
+		ExpiresAt:               time.Now().Add(5 * time.Minute).Unix(),
+		Scopes:                  []string{session.CredentialType},
+		Nonce:                   nonce,
+		AuthProvider:            model.AuthProviderSAML,
+		AuthenticSourcePersonID: identifier,
+		PreAuthorized:           true,
+	}
+	if credSourceErr == nil {
+		authCtx.DataSource = string(credSource.DataSource)
+		authCtx.AuthenticSource = credSource.AuthenticSource
 	}
 	if err = s.cacheService.AuthContext.Save(ctx, authCtx); err != nil {
 		span.SetStatus(codes.Error, "pre-auth code persistence failed")
@@ -310,14 +408,38 @@ func (s *Service) endpointSAMLACS(ctx context.Context, c *gin.Context) (any, err
 	}
 
 	// Store document data so the credential endpoint can issue the credential
-	// when the wallet redeems the offer.
-	doc := &model.CompleteDocument{
-		Meta:         &model.MetaData{AuthenticSource: session.IDPEntityID},
-		DocumentData: claims,
-	}
-	if err = s.apiv1.StoreVCIDocuments(ctx, preAuthCode, map[string]*model.CompleteDocument{session.IDPEntityID: doc}); err != nil {
-		span.SetStatus(codes.Error, "failed to store VCI documents")
-		return nil, fmt.Errorf("failed to store VCI documents: %w", err)
+	// when the wallet redeems the offer. A datastore scope must serve its
+	// pre-loaded document (found via the authenticated identity), not the SAML
+	// assertion claims — mirroring the VCI-mode branch above. Assertion scopes
+	// store the transformed claims directly and get assertion defaults merged
+	// in; other sources (datastore, external API) own their document data.
+	if credSourceErr == nil && credSource.DataSource == model.DataSourceDatastore {
+		dsCred := s.cfg.APIGW.DataSources.Datastore.Scopes[session.CredentialType]
+		if err = s.apiv1.LookupDatastoreByIdentity(ctx, preAuthCode, session.CredentialType, authenticSource, claims, &dsCred); err != nil {
+			span.SetStatus(codes.Error, "datastore lookup failed")
+			return nil, fmt.Errorf("standalone SAML datastore lookup failed: %w", err)
+		}
+	} else {
+		if credSourceErr == nil && credSource.DataSource == model.DataSourceAssertion {
+			defaults, derr := s.cfg.APIGW.DataSources.Assertion.Scopes[session.CredentialType].ResolveDefaults(time.Now())
+			if derr != nil {
+				span.SetStatus(codes.Error, "assertion defaults resolve failed")
+				return nil, fmt.Errorf("failed to resolve assertion defaults: %w", derr)
+			}
+			if err := credential.MergeDefaults(claims, defaults); err != nil {
+				span.SetStatus(codes.Error, "assertion defaults merge failed")
+				return nil, fmt.Errorf("failed to merge assertion defaults: %w", err)
+			}
+		}
+		doc := &model.CompleteDocument{
+			Meta:          &model.MetaData{AuthenticSource: session.IDPEntityID},
+			DocumentData:  claims,
+			OpeningClaims: openingClaims,
+		}
+		if err = s.apiv1.StoreVCIDocuments(ctx, preAuthCode, map[string]*model.CompleteDocument{session.IDPEntityID: doc}); err != nil {
+			span.SetStatus(codes.Error, "failed to store VCI documents")
+			return nil, fmt.Errorf("failed to store VCI documents: %w", err)
+		}
 	}
 
 	// Clean up SAML session (clear err so defer doesn't double-delete)

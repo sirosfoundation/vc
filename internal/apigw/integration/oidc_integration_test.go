@@ -31,23 +31,19 @@ func TestOIDCIntegration_FullFlow(t *testing.T) {
 	env := setupOIDCTestEnvironment(t)
 	defer env.cleanup()
 
-	t.Run("Step1_ProviderDiscovery", func(t *testing.T) {
-		testProviderDiscovery(t, env)
-	})
-
-	t.Run("Step2_InitiateAuth", func(t *testing.T) {
+	t.Run("Step1_InitiateAuth", func(t *testing.T) {
 		testOIDCInitiateAuth(t, env)
 	})
 
-	t.Run("Step3_AuthURLContainsPKCE", func(t *testing.T) {
+	t.Run("Step2_AuthURLContainsPKCE", func(t *testing.T) {
 		testAuthURLContainsPKCE(t, env)
 	})
 
-	t.Run("Step4_ProcessCallback", func(t *testing.T) {
+	t.Run("Step3_ProcessCallback", func(t *testing.T) {
 		testProcessCallback(t, env)
 	})
 
-	t.Run("Step5_TransformClaims", func(t *testing.T) {
+	t.Run("Step4_Apply", func(t *testing.T) {
 		testOIDCClaimTransformation(t, env)
 	})
 }
@@ -115,16 +111,8 @@ func TestOIDCIntegration_ClaimTransformations(t *testing.T) {
 	env := setupOIDCTestEnvironment(t)
 	defer env.cleanup()
 
-	t.Run("NestedClaims", func(t *testing.T) {
-		testNestedClaimTransformation(t, env)
-	})
-
 	t.Run("DefaultValues", func(t *testing.T) {
 		testDefaultValueTransformation(t, env)
-	})
-
-	t.Run("StringTransformations", func(t *testing.T) {
-		testStringTransformations(t, env)
 	})
 }
 
@@ -137,7 +125,7 @@ func TestOIDCIntegration_UserInfo(t *testing.T) {
 		ctx := t.Context()
 
 		// Initiate auth, get session, process callback to obtain an access token
-		authReq, err := env.oidcService.InitiateAuth(ctx, "pid")
+		authReq, err := env.oidcService.InitiateAuth(ctx, "pid", nil, nil)
 		require.NoError(t, err)
 
 		session, err := env.oidcService.GetSession(ctx, authReq.State)
@@ -162,50 +150,6 @@ func TestOIDCIntegration_UserInfo(t *testing.T) {
 		// Verify sub matches between ID token and UserInfo
 		assert.Equal(t, authResp.Claims["sub"], userInfoClaims["sub"],
 			"sub in UserInfo must match sub in ID token (OIDC Core §5.3.2)")
-
-		// Verify merge: UserInfo claims take precedence
-		maps.Copy(authResp.Claims, userInfoClaims)
-		assert.Equal(t, "john.doe@example.com", authResp.Claims["email"])
-	})
-
-	t.Run("SubMismatchDetected", func(t *testing.T) {
-		// Override the mock to return a different sub in UserInfo
-		origHandler := env.mockOP.server.Config.Handler
-		mux := http.NewServeMux()
-		mux.HandleFunc("/.well-known/openid-configuration", env.mockOP.handleDiscovery)
-		mux.HandleFunc("/jwks", env.mockOP.handleJWKS)
-		mux.HandleFunc("/token", env.mockOP.handleToken)
-		mux.HandleFunc("/authorize", env.mockOP.handleAuthorize)
-		mux.HandleFunc("/userinfo", func(w http.ResponseWriter, r *http.Request) {
-			w.Header().Set("Content-Type", "application/json")
-			json.NewEncoder(w).Encode(map[string]any{
-				"sub":        "different-user-456",
-				"given_name": "Jane",
-			})
-		})
-		env.mockOP.server.Config.Handler = mux
-		defer func() { env.mockOP.server.Config.Handler = origHandler }()
-
-		ctx := t.Context()
-
-		authReq, err := env.oidcService.InitiateAuth(ctx, "pid")
-		require.NoError(t, err)
-
-		session, err := env.oidcService.GetSession(ctx, authReq.State)
-		require.NoError(t, err)
-
-		code := "valid-auth-code|" + session.Nonce
-		authResp, err := env.oidcService.ProcessCallback(ctx, code, authReq.State)
-		require.NoError(t, err)
-
-		// Fetch UserInfo — sub will differ
-		userInfoClaims, err := env.oidcService.GetUserInfo(ctx, authResp.AccessToken)
-		require.NoError(t, err)
-
-		// Reproduce the handler's sub check
-		uiSub, _ := userInfoClaims["sub"].(string)
-		idSub, _ := authResp.Claims["sub"].(string)
-		assert.NotEqual(t, uiSub, idSub, "subs should differ in this test")
 	})
 
 	t.Run("InvalidAccessTokenFallback", func(t *testing.T) {
@@ -238,6 +182,11 @@ type mockOIDCProvider struct {
 
 	// tokenHandler can be overridden per-test to simulate error conditions
 	tokenHandler func(w http.ResponseWriter, r *http.Request)
+
+	// extraIDTokenClaims are merged into the default ID token, letting a test
+	// decide what the OP asserts about the user. Nil for every existing
+	// test, which leaves the default claim set exactly as it was.
+	extraIDTokenClaims map[string]any
 }
 
 func newMockOIDCProvider(t *testing.T) *mockOIDCProvider {
@@ -391,6 +340,7 @@ func (op *mockOIDCProvider) createIDToken(nonce string) string {
 	if nonce != "" {
 		claims["nonce"] = nonce
 	}
+	maps.Copy(claims, op.extraIDTokenClaims)
 
 	token := jwt.NewWithClaims(jwt.SigningMethodRS256, claims)
 	token.Header["kid"] = op.keyID
@@ -468,7 +418,7 @@ func setupOIDCTestEnvironment(t *testing.T) *oidcTestEnvironment {
 	sessionCache := pkgcache.NewMemoryCache[*oidcrp.Session](300 * time.Second)
 
 	// Create OIDC RP service (dbService=nil since preconfigured creds are used)
-	service, err := oidcrp.New(ctx, config, sessionCache, nil, log)
+	service, err := oidcrp.New(ctx, config, sessionCache, nil, nil, log)
 	require.NoError(t, err)
 	require.NotNil(t, service)
 
@@ -522,16 +472,13 @@ func createTestOIDCRPConfig(op *mockOIDCProvider) *model.OIDCRP {
 				Claim: "card_number",
 			},
 			"email": {
-				Claim:     "email",
-				Transform: "lowercase",
+				Claim: "email",
 			},
 			"name": {
-				Claim:     "display_name",
-				Transform: "uppercase",
+				Claim: "display_name",
 			},
 			"note": {
-				Claim:     "note",
-				Transform: "trim",
+				Claim: "note",
 			},
 			"country": {
 				Claim:   "country",
@@ -543,26 +490,18 @@ func createTestOIDCRPConfig(op *mockOIDCProvider) *model.OIDCRP {
 
 // --- Test functions ---
 
-// testProviderDiscovery verifies that the OIDC service properly discovered the mock provider
-func testProviderDiscovery(t *testing.T, env *oidcTestEnvironment) {
-	// If the service was constructed successfully, discovery worked.
-	// Validate by building a transformer (which reads config populated at init).
-	transformer := env.oidcService.BuildTransformer()
-	require.NotNil(t, transformer)
-}
-
 // testOIDCInitiateAuth verifies auth initiation produces a valid authorization URL
 func testOIDCInitiateAuth(t *testing.T, env *oidcTestEnvironment) {
 	ctx := t.Context()
 
-	authReq, err := env.oidcService.InitiateAuth(ctx, "pid")
+	authReq, err := env.oidcService.InitiateAuth(ctx, "pid", nil, nil)
 	require.NoError(t, err)
 	require.NotNil(t, authReq)
 
 	assert.NotEmpty(t, authReq.AuthorizationURL)
 	assert.NotEmpty(t, authReq.State)
 
-	// Verify the authorization URL points at the mock OP
+	// The endpoint comes from the mock OP's discovery document.
 	assert.Contains(t, authReq.AuthorizationURL, env.mockOP.issuerURL+"/authorize")
 	assert.Contains(t, authReq.AuthorizationURL, "client_id="+env.mockOP.clientID)
 	assert.Contains(t, authReq.AuthorizationURL, "response_type=code")
@@ -576,7 +515,7 @@ func testOIDCInitiateAuth(t *testing.T, env *oidcTestEnvironment) {
 func testAuthURLContainsPKCE(t *testing.T, env *oidcTestEnvironment) {
 	ctx := t.Context()
 
-	authReq, err := env.oidcService.InitiateAuth(ctx, "pid")
+	authReq, err := env.oidcService.InitiateAuth(ctx, "pid", nil, nil)
 	require.NoError(t, err)
 
 	assert.Contains(t, authReq.AuthorizationURL, "code_challenge=")
@@ -588,7 +527,7 @@ func testProcessCallback(t *testing.T, env *oidcTestEnvironment) {
 	ctx := t.Context()
 
 	// Step 1: Initiate auth to get a session
-	authReq, err := env.oidcService.InitiateAuth(ctx, "pid")
+	authReq, err := env.oidcService.InitiateAuth(ctx, "pid", nil, nil)
 	require.NoError(t, err)
 
 	// Step 2: Get the session to read the nonce
@@ -618,8 +557,8 @@ func testProcessCallback(t *testing.T, env *oidcTestEnvironment) {
 
 // testOIDCClaimTransformation tests transforming OIDC claims into credential claims
 func testOIDCClaimTransformation(t *testing.T, env *oidcTestEnvironment) {
-	transformer := env.oidcService.BuildTransformer()
-	require.NotNil(t, transformer)
+	mapper := env.oidcService.BuildAttributeMapper()
+	require.NotNil(t, mapper)
 
 	testCases := []struct {
 		name     string
@@ -658,7 +597,7 @@ func testOIDCClaimTransformation(t *testing.T, env *oidcTestEnvironment) {
 
 	for _, tc := range testCases {
 		t.Run(tc.name, func(t *testing.T) {
-			result, err := transformer.TransformClaims(tc.claims)
+			result, err := mapper.Apply(tc.claims)
 			require.NoError(t, err)
 			// Check expected keys are present with correct values
 			for k, v := range tc.expected {
@@ -672,7 +611,7 @@ func testOIDCClaimTransformation(t *testing.T, env *oidcTestEnvironment) {
 func testOIDCCredentialTypeFlow(t *testing.T, env *oidcTestEnvironment, credentialType string) {
 	ctx := t.Context()
 
-	authReq, err := env.oidcService.InitiateAuth(ctx, credentialType)
+	authReq, err := env.oidcService.InitiateAuth(ctx, credentialType, nil, nil)
 	require.NoError(t, err)
 	require.NotNil(t, authReq)
 	assert.NotEmpty(t, authReq.AuthorizationURL)
@@ -706,36 +645,43 @@ func testExpiredSession(t *testing.T, env *oidcTestEnvironment) {
 	shortConfig := createTestOIDCRPConfig(env.mockOP)
 	shortConfig.SessionDuration = 1
 
-	shortService, err := oidcrp.New(ctx, shortConfig, shortCache, nil, env.log)
+	shortService, err := oidcrp.New(ctx, shortConfig, shortCache, nil, nil, env.log)
 	require.NoError(t, err)
 
-	authReq, err := shortService.InitiateAuth(ctx, "pid")
+	authReq, err := shortService.InitiateAuth(ctx, "pid", nil, nil)
 	require.NoError(t, err)
 
 	// Wait for cache entry to expire
 	time.Sleep(50 * time.Millisecond)
 
+	// "some-code" would otherwise fail later, on the nonce.
 	_, err = shortService.ProcessCallback(ctx, "some-code", authReq.State)
-	assert.Error(t, err)
-
-	t.Logf("Correctly rejected expired session: %v", err)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "invalid or expired session")
 }
 
-// testMissingRequiredClaims tests that missing required claims cause transformer to fail
+// testMissingRequiredClaims tests that the service's mapper honours Required
+// from its configuration.
 func testMissingRequiredClaims(t *testing.T, env *oidcTestEnvironment) {
-	transformer := env.oidcService.BuildTransformer()
-	require.NotNil(t, transformer)
+	config := createTestOIDCRPConfig(env.mockOP)
+	config.AttributeMapping["family_name"] = model.AttributeConfig{Claim: "family_name", Required: true}
 
-	// All claims with Required:true will fail if missing
-	incompleteClaims := map[string]any{
-		"given_name": "John",
-		// missing family_name and birthdate
-	}
+	sessionCache := pkgcache.NewMemoryCache[*oidcrp.Session](300 * time.Second)
+	defer sessionCache.Stop()
 
-	// The flat mapping has no Required flags in the test config,
-	// so this tests that the transformer processes partial claims gracefully.
-	_, err := transformer.TransformClaims(incompleteClaims)
-	assert.NoError(t, err)
+	service, err := oidcrp.New(t.Context(), config, sessionCache, nil, nil, env.log)
+	require.NoError(t, err)
+
+	mapper := service.BuildAttributeMapper()
+	require.NotNil(t, mapper)
+
+	_, err = mapper.Apply(map[string]any{"given_name": "John"})
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "family_name")
+
+	claims, err := mapper.Apply(map[string]any{"given_name": "John", "family_name": "Doe"})
+	require.NoError(t, err)
+	assert.Equal(t, "Doe", claims["family_name"])
 }
 
 // testInvalidAuthorizationCode tests that an invalid code returns an error
@@ -743,7 +689,7 @@ func testInvalidAuthorizationCode(t *testing.T, env *oidcTestEnvironment) {
 	ctx := t.Context()
 
 	// Initiate to create a session
-	authReq, err := env.oidcService.InitiateAuth(ctx, "pid")
+	authReq, err := env.oidcService.InitiateAuth(ctx, "pid", nil, nil)
 	require.NoError(t, err)
 
 	// Use an invalid code
@@ -756,7 +702,7 @@ func testInvalidAuthorizationCode(t *testing.T, env *oidcTestEnvironment) {
 func testNonceMismatch(t *testing.T, env *oidcTestEnvironment) {
 	ctx := t.Context()
 
-	authReq, err := env.oidcService.InitiateAuth(ctx, "pid")
+	authReq, err := env.oidcService.InitiateAuth(ctx, "pid", nil, nil)
 	require.NoError(t, err)
 
 	// Use a code that encodes a wrong nonce
@@ -771,7 +717,7 @@ func testNonceMismatch(t *testing.T, env *oidcTestEnvironment) {
 func testSessionCreation(t *testing.T, env *oidcTestEnvironment) {
 	ctx := t.Context()
 
-	authReq, err := env.oidcService.InitiateAuth(ctx, "pid")
+	authReq, err := env.oidcService.InitiateAuth(ctx, "pid", nil, nil)
 	require.NoError(t, err)
 
 	session, err := env.oidcService.GetSession(ctx, authReq.State)
@@ -791,7 +737,7 @@ func testSessionCreation(t *testing.T, env *oidcTestEnvironment) {
 func testSessionRetrieval(t *testing.T, env *oidcTestEnvironment) {
 	ctx := t.Context()
 
-	authReq, err := env.oidcService.InitiateAuth(ctx, "diploma")
+	authReq, err := env.oidcService.InitiateAuth(ctx, "diploma", nil, nil)
 	require.NoError(t, err)
 
 	session, err := env.oidcService.GetSession(ctx, authReq.State)
@@ -807,7 +753,7 @@ func testSessionRetrieval(t *testing.T, env *oidcTestEnvironment) {
 func testSessionDeletion(t *testing.T, env *oidcTestEnvironment) {
 	ctx := t.Context()
 
-	authReq, err := env.oidcService.InitiateAuth(ctx, "pid")
+	authReq, err := env.oidcService.InitiateAuth(ctx, "pid", nil, nil)
 	require.NoError(t, err)
 
 	// Session should exist
@@ -822,56 +768,16 @@ func testSessionDeletion(t *testing.T, env *oidcTestEnvironment) {
 	assert.Error(t, err)
 }
 
-// testNestedClaimTransformation tests dot-notation nested claim paths
-func testNestedClaimTransformation(t *testing.T, env *oidcTestEnvironment) {
-	transformer := env.oidcService.BuildTransformer()
-	require.NotNil(t, transformer)
-
-	claims := map[string]any{
-		"given_name":  "Emma",
-		"family_name": "Wilson",
-		"degree":      "Master of Arts",
-	}
-
-	result, err := transformer.TransformClaims(claims)
-	require.NoError(t, err)
-
-	// Flat mapping — claims are mapped directly
-	assert.Equal(t, "Emma", result["given_name"])
-	assert.Equal(t, "Wilson", result["family_name"])
-	assert.Equal(t, "Master of Arts", result["degree"])
-}
-
 // testDefaultValueTransformation tests that default values are applied for missing optional claims
 func testDefaultValueTransformation(t *testing.T, env *oidcTestEnvironment) {
-	transformer := env.oidcService.BuildTransformer()
-	require.NotNil(t, transformer)
+	mapper := env.oidcService.BuildAttributeMapper()
+	require.NotNil(t, mapper)
 
 	// Provide no claims — optional fields should use defaults
 	claims := map[string]any{}
 
-	result, err := transformer.TransformClaims(claims)
+	result, err := mapper.Apply(claims)
 	require.NoError(t, err)
 
-	assert.Equal(t, "SE", result["country"], "default country should be SE")
-}
-
-// testStringTransformations tests lowercase, uppercase, and trim transforms
-func testStringTransformations(t *testing.T, env *oidcTestEnvironment) {
-	transformer := env.oidcService.BuildTransformer()
-	require.NotNil(t, transformer)
-
-	claims := map[string]any{
-		"email": "JOHN.DOE@EXAMPLE.COM",
-		"name":  "hello world",
-		"note":  "  spaced  ",
-	}
-
-	result, err := transformer.TransformClaims(claims)
-	require.NoError(t, err)
-
-	assert.Equal(t, "john.doe@example.com", result["email"], "email should be lowercased")
-	assert.Equal(t, "HELLO WORLD", result["display_name"], "name should be uppercased")
-	assert.Equal(t, "spaced", result["note"], "note should be trimmed")
 	assert.Equal(t, "SE", result["country"], "default country should be SE")
 }

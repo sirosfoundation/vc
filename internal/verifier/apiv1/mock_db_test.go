@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"sync"
+	"testing"
 	"time"
 
 	"github.com/SUNET/vc/internal/verifier/cache"
@@ -112,23 +113,34 @@ func (m *MockDBService) ToDBService() *db.Service {
 }
 
 // CreateTestClientWithMock creates a test Client with a mock database for testing handlers
-func CreateTestClientWithMock(cfg *model.Cfg) (*Client, *MockDBService) {
+// CreateTestClientWithMock builds a Client wired to mock dependencies.
+//
+// t is taken so the openid4vp client's ephemeral key cache can be stopped
+// when the test finishes; it starts a background expiry goroutine that would
+// otherwise outlive every test in the suite.
+//
+// The cache.NewTestMemory* caches below start goroutines too. MemoryCache
+// has a Stop method, but cache.Service types those fields as the Cache
+// interface, which does not include it - so they are stopped through a type
+// assertion. AuthContext is backed by MemoryStore, which has no Stop at all,
+// and is the one goroutine left running.
+func CreateTestClientWithMock(t testing.TB, cfg *model.Cfg) (*Client, *MockDBService) {
 	ctx := context.TODO()
 
 	if cfg == nil {
 		cfg = &model.Cfg{
+			Common: &model.Common{},
 			Verifier: &model.Verifier{
 				PublicURL: "https://verifier.example.com",
 				Outbound: model.VerifierOutbound{
 					OIDCProvider: &model.OIDCOP{
-						Issuer:               "https://verifier.example.com",
-						SubjectType:          "public",
-						SubjectSalt:          "test-salt",
-						SessionDuration:      900,   // 15 minutes
-						CodeDuration:         600,   // 10 minutes
-						AccessTokenDuration:  3600,  // 1 hour
-						IDTokenDuration:      3600,  // 1 hour
-						RefreshTokenDuration: 86400, // 24 hours
+						Issuer:              "https://verifier.example.com",
+						SubjectType:         "public",
+						SubjectSalt:         "test-salt",
+						SessionDuration:     900,  // 15 minutes
+						CodeDuration:        600,  // 10 minutes
+						AccessTokenDuration: 3600, // 1 hour
+						IDTokenDuration:     3600, // 1 hour
 					},
 				},
 			},
@@ -152,9 +164,32 @@ func CreateTestClientWithMock(cfg *model.Cfg) (*Client, *MockDBService) {
 			AuthContext:            cache.NewTestMemoryStore(15 * time.Minute),
 			EphemeralEncryptionKey: cache.NewTestMemoryCache[jwk.Key](10 * time.Minute),
 			RequestObject:          cache.NewTestMemoryCache[*openid4vp.RequestObject](5 * time.Minute),
+			UsedJTI:                cache.NewTestMemoryCache[bool](15 * time.Minute),
 			Credential:             cache.NewTestMemoryCache[[]sdjwtvc.CredentialCache](5 * time.Minute),
 		},
 		jwksResolver: trust.NewJWKSKeyResolver(trust.JWKSResolverConfig{}),
+		// Production wires this in New(); without it any path that needs an
+		// ephemeral encryption key - such as an encrypted response_mode -
+		// has nothing to generate one from.
+		openid4vp: &openid4vp.Client{
+			EphemeralKeyCache:  openid4vp.NewEphemeralEncryptionKeyCache(10 * time.Minute),
+			RequestObjectCache: openid4vp.NewRequestObjectCache(5 * time.Minute),
+		},
+	}
+
+	t.Cleanup(client.openid4vp.Close)
+
+	// Stop the memory caches that can be stopped. The Cache interface omits
+	// Stop, so this asserts for it rather than widening the interface for a
+	// test-only need.
+	for _, c := range []any{
+		client.cacheService.Credential,
+		client.cacheService.EphemeralEncryptionKey,
+		client.cacheService.RequestObject,
+	} {
+		if stoppable, ok := c.(interface{ Stop() }); ok {
+			t.Cleanup(stoppable.Stop)
+		}
 	}
 
 	return client, mockDB

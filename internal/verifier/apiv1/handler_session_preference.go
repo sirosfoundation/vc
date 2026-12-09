@@ -12,8 +12,20 @@ import (
 
 // UpdateSessionPreferenceRequest represents a request to update session display preference
 type UpdateSessionPreferenceRequest struct {
-	SessionID             string `json:"session_id" binding:"required" validate:"required,max=128,printascii"`
+	// SessionID is the authorization context this call targets. Callers
+	// supply it in the JSON body: the OIDC-OP flow has it from template
+	// render time; the standalone verifier UI gets it from the reply of
+	// /ui/interaction (also persisted in sessionStorage so it survives a
+	// reload). The HTTP layer falls back to the gin cookie session only
+	// when the body is empty - a legacy / storage-blocked compatibility
+	// path, not the normal channel.
+	SessionID             string `json:"session_id" validate:"omitempty,max=128,printascii"`
 	ShowCredentialDetails bool   `json:"show_credential_details"`
+	// WalletFollowsRedirect is optional. When non-nil it records that the
+	// user is continuing in a same-device web wallet that should follow
+	// redirect_uri from direct_post. Omitted on credential-display saves
+	// so those POSTs do not clear a previously set flag.
+	WalletFollowsRedirect *bool `json:"wallet_follows_redirect"`
 }
 
 // UpdateSessionPreferenceResponse contains the response
@@ -23,6 +35,10 @@ type UpdateSessionPreferenceResponse struct {
 
 // UpdateSessionPreference updates the session's credential display preference
 func (c *Client) UpdateSessionPreference(ctx context.Context, req *UpdateSessionPreferenceRequest) (*UpdateSessionPreferenceResponse, error) {
+	if req.SessionID == "" {
+		return nil, ErrSessionNotFound
+	}
+
 	// Get session
 	authCtx, err := c.cacheService.AuthContext.GetByID(ctx, req.SessionID)
 	if err != nil {
@@ -34,6 +50,9 @@ func (c *Client) UpdateSessionPreference(ctx context.Context, req *UpdateSession
 
 	// Update preference
 	authCtx.ShowCredentialDetails = req.ShowCredentialDetails
+	if req.WalletFollowsRedirect != nil {
+		authCtx.WalletFollowsRedirect = *req.WalletFollowsRedirect
+	}
 
 	if err := c.cacheService.AuthContext.Update(ctx, authCtx); err != nil {
 		c.log.Error(err, "Failed to update session preference")
@@ -66,6 +85,16 @@ func (c *Client) ConfirmCredentialDisplay(ctx context.Context, req *ConfirmCrede
 	}
 
 	// Verify session is in the right state
+	// The third place a code is issued, and the last one without a deadline
+	// check. Without it a confirmation could mint an authorization code
+	// arbitrarily long after the presentation window closed - and the Mongo
+	// retention, anchored to CreatedAt, could then evict the session while
+	// that code was still valid.
+	if sessionExpired(authCtx) {
+		c.log.Info("Credential display confirmed for an expired session", "session_id", authCtx.SessionID)
+		return nil, ErrSessionExpired
+	}
+
 	if authCtx.Status != cache.SessionStatusAwaitingPresentation {
 		c.log.Info("Session not awaiting confirmation", "session_id", req.SessionID, "status", authCtx.Status)
 		return nil, ErrInvalidRequest
@@ -156,7 +185,6 @@ type GetCredentialDisplayDataResponse struct {
 	ShowClaims        bool           `json:"show_claims"`
 	PrimaryColor      string         `json:"primary_color"`
 	SecondaryColor    string         `json:"secondary_color"`
-	CustomCSS         string         `json:"custom_css"`
 }
 
 // GetCredentialDisplayData retrieves data needed for the credential display page
@@ -186,18 +214,13 @@ func (c *Client) GetCredentialDisplayData(ctx context.Context, req *GetCredentia
 		State:             authCtx.State,
 		ShowRawCredential: c.cfg.Verifier.CredentialDisplay.ShowRawCredential,
 		ShowClaims:        model.BoolVal(c.cfg.Verifier.CredentialDisplay.ShowClaims, true),
-		PrimaryColor:      c.cfg.Verifier.AuthorizationPageCSS.PrimaryColor,
-		SecondaryColor:    c.cfg.Verifier.AuthorizationPageCSS.SecondaryColor,
-		CustomCSS:         c.cfg.Verifier.AuthorizationPageCSS.CustomCSS,
 	}
 
-	// Set defaults
-	if response.PrimaryColor == "" {
-		response.PrimaryColor = "#3182ce"
-	}
-	if response.SecondaryColor == "" {
-		response.SecondaryColor = "#2c5282"
-	}
+	// Same resolution as the authorization page: the theme picks the colors
+	// and primary_color/secondary_color override them. Read through
+	// ThemeColors rather than off the config so a deployment on the purple
+	// theme does not get a blue details page.
+	response.PrimaryColor, response.SecondaryColor = c.cfg.Verifier.AuthorizationPageCSS.ThemeColors()
 
 	return response, nil
 }

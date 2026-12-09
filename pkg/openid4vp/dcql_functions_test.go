@@ -428,12 +428,16 @@ func TestValidateCredentialQuery(t *testing.T) {
 			expectError: false,
 		},
 		{
+			// Fully expanded IRIs, which is what type_values is matched as
+			// (OpenID4VP 1.0 B.3.2). This fixture used compact terms and
+			// expected them to pass - the exact field mix-up the validator
+			// now refuses.
 			name: "valid ldp_vc query with type values",
 			query: CredentialQuery{
 				ID:     "test_credential",
 				Format: "ldp_vc",
 				Meta: MetaQuery{
-					TypeValues: [][]string{{"VerifiableCredential", "PersonalID"}},
+					TypeValues: [][]string{{BaseVCTypeIRI, "https://example.org/id#PersonalID"}},
 				},
 			},
 			expectError: false,
@@ -518,7 +522,8 @@ func TestNewVC20CredentialQuery(t *testing.T) {
 	assert.NotNil(t, query)
 	assert.Equal(t, id, query.ID)
 	assert.Equal(t, "ldp_vc", query.Format)
-	assert.True(t, query.RequireCryptographicHolderBinding)
+	assert.NotNil(t, query.RequireCryptographicHolderBinding)
+	assert.True(t, query.RequiresCryptographicHolderBinding())
 	assert.Equal(t, typeValues, query.Meta.TypeValues)
 	assert.Equal(t, claims, query.Claims)
 }

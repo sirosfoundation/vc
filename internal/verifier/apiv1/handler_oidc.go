@@ -15,11 +15,15 @@ import (
 	"github.com/SUNET/vc/internal/verifier/db"
 	"github.com/SUNET/vc/pkg/cache"
 	"github.com/SUNET/vc/pkg/crypto"
-	"github.com/SUNET/vc/pkg/helpers"
 	"github.com/SUNET/vc/pkg/jose"
+	"github.com/SUNET/vc/pkg/model"
 	"github.com/SUNET/vc/pkg/oauth2"
 
+	"github.com/SUNET/vc/pkg/openid4vp"
+
 	"github.com/golang-jwt/jwt/v5"
+	"github.com/lestrrat-go/jwx/v3/jwa"
+	"github.com/lestrrat-go/jwx/v3/jwe"
 	"github.com/skip2/go-qrcode"
 	"golang.org/x/crypto/bcrypt"
 )
@@ -60,14 +64,12 @@ type AuthorizeResponse struct {
 	PollURL          string       `json:"poll_url"`
 	WalletLinks      []WalletLink `json:"wallet_links,omitempty"`
 	PreferredFormats []string     `json:"preferred_formats"`
-	UseJAR           bool         `json:"use_jar"`
 	ResponseMode     string       `json:"response_mode"`
 	Title            string       `json:"title"`
 	Subtitle         string       `json:"subtitle"`
 	PrimaryColor     string       `json:"primary_color"`
 	SecondaryColor   string       `json:"secondary_color"`
 	Theme            string       `json:"theme"`
-	CustomCSS        string       `json:"custom_css"`
 	CSSFile          string       `json:"css_file"`
 	LogoURL          string       `json:"logo_url"`
 }
@@ -79,24 +81,24 @@ func (c *Client) Authorize(ctx context.Context, req *AuthorizeRequest) (*Authori
 
 	if c.cfg.Verifier.Outbound.OIDCProvider == nil {
 		c.log.Error(nil, "OIDC Provider not configured")
-		return nil, ErrServerError
+		return nil, fmt.Errorf("%w: %w", ErrServerError, ErrUntrustedRedirect)
 	}
 
 	// Validate client (includes static clients from config)
-	client, _, err := c.getClientByID(ctx, req.ClientID)
+	client, isStaticClient, err := c.getClientByID(ctx, req.ClientID)
 	if err != nil {
 		c.log.Error(err, "Failed to get client")
-		return nil, ErrServerError
+		return nil, fmt.Errorf("%w: %w", ErrServerError, ErrUntrustedRedirect)
 	}
 	if client == nil {
 		c.log.Info("Client not found", "client_id", req.ClientID)
-		return nil, ErrInvalidClient
+		return nil, fmt.Errorf("%w: %w", ErrInvalidClient, ErrUntrustedRedirect)
 	}
 
 	// Validate redirect URI
 	if !c.matchRedirectURI(client.RedirectURIs, req.RedirectURI) {
 		c.log.Info("Invalid redirect URI", "redirect_uri", req.RedirectURI, "allowed_redirect_uris", client.RedirectURIs, "client_id", req.ClientID)
-		return nil, ErrInvalidRequest
+		return nil, fmt.Errorf("%w: %w", ErrInvalidRequest, ErrUntrustedRedirect)
 	}
 
 	// Validate response type
@@ -115,8 +117,18 @@ func (c *Client) Authorize(ctx context.Context, req *AuthorizeRequest) (*Authori
 	}
 
 	// Validate PKCE if required
-	if client.RequirePKCE && req.CodeChallenge == "" {
+	if c.pkceRequired(client, isStaticClient) && req.CodeChallenge == "" {
 		c.log.Info("PKCE required but no code_challenge provided")
+		return nil, ErrInvalidRequest
+	}
+
+	// A challenge the OP cannot verify is worse than none: every method but
+	// S256 fell through CreateCodeChallenge unchanged, so an unrecognised
+	// or omitted method was silently treated as plain - where the challenge
+	// IS the verifier and anyone holding the code can redeem it. Discovery
+	// advertises ["S256"] alone (SUNET/vc#757).
+	if req.CodeChallenge != "" && !pkceMethodSupported(req.CodeChallengeMethod) {
+		c.log.Info("Unsupported code_challenge_method", "method", req.CodeChallengeMethod)
 		return nil, ErrInvalidRequest
 	}
 
@@ -136,8 +148,17 @@ func (c *Client) Authorize(ctx context.Context, req *AuthorizeRequest) (*Authori
 	authCtx := &cache.AuthorizationContext{
 		SessionID: sessionID,
 		CreatedAt: time.Now(),
-		// Authorization request expires after the code duration
-		ExpiresAt:           time.Now().Add(time.Duration(c.cfg.Verifier.Outbound.OIDCProvider.CodeDuration) * time.Second).Unix(),
+		// How long the user has to complete the presentation.
+		//
+		// This used to be code_duration, which is the lifetime of the
+		// authorization CODE - a different clock, started later, when the
+		// presentation has already succeeded (handler_openid4vp.go sets
+		// CodeExpiresAt then). Sharing one key meant lengthening the code's
+		// lifetime silently lengthened the presentation window, while
+		// presentation_timeout, the key named for this, was read nowhere at
+		// all (SUNET/vc#756). Both default to 300s, so the default
+		// behaviour is unchanged.
+		ExpiresAt:           time.Now().Add(c.cfg.Verifier.Inbound.OpenID4VP.GetPresentationTimeout()).Unix(),
 		Status:              cache.SessionStatusPending,
 		ClientID:            req.ClientID,
 		RedirectURI:         req.RedirectURI,
@@ -149,6 +170,11 @@ func (c *Client) Authorize(ctx context.Context, req *AuthorizeRequest) (*Authori
 		ResponseType:        req.ResponseType,
 		ResponseMode:        req.ResponseMode,
 		DCQLQuery:           dcqlQuery,
+		// A wallet keys its vp_token by credential query id, and a template
+		// names its queries whatever its author chose, so
+		// VerificationDirectPost needs this to find a scope's response. Empty
+		// for a query built from credential_metadata, where the two agree.
+		ScopeQueryIDs: c.ScopeQueryIDs(ctx, dcqlQuery, requestedScopes),
 	}
 
 	// Save session
@@ -158,7 +184,12 @@ func (c *Client) Authorize(ctx context.Context, req *AuthorizeRequest) (*Authori
 	}
 
 	// Generate OpenID4VP authorization request
-	authzReqURL, authzParams, err := buildOpenID4VPAuthzRequest(c.cfg.Verifier.PublicURL, sessionID)
+	clientID, err := c.cfg.Verifier.VerifierClientID(c.pkiSigningCert)
+	if err != nil {
+		c.log.Error(err, "Failed to determine verifier client_id")
+		return nil, ErrServerError
+	}
+	authzReqURL, authzParams, err := buildOpenID4VPAuthzRequest(c.cfg.Verifier.PublicURL, sessionID, clientID)
 	if err != nil {
 		c.log.Error(err, "Failed to build OpenID4VP authorization request")
 		return nil, ErrServerError
@@ -204,10 +235,13 @@ func (c *Client) Authorize(ctx context.Context, req *AuthorizeRequest) (*Authori
 			QRCodeImageURL: walletQRURL,
 		})
 	}
+	// Maps have randomized iteration order; sort so the UI is stable across reloads.
+	slices.SortFunc(response.WalletLinks, func(a, b WalletLink) int {
+		return strings.Compare(a.Name, b.Name)
+	})
 
 	// Add Digital Credentials API configuration
 	response.PreferredFormats = c.cfg.Verifier.DigitalCredentials.PreferredFormats
-	response.UseJAR = c.cfg.Verifier.DigitalCredentials.UseJAR
 	response.ResponseMode = c.cfg.Verifier.DigitalCredentials.ResponseMode
 
 	// Add CSS customization configuration
@@ -220,19 +254,14 @@ func (c *Client) Authorize(ctx context.Context, req *AuthorizeRequest) (*Authori
 	if response.Subtitle == "" {
 		response.Subtitle = "Please present your digital credential to continue"
 	}
-	response.PrimaryColor = cssConfig.PrimaryColor
-	if response.PrimaryColor == "" {
-		response.PrimaryColor = "#3182ce"
-	}
-	response.SecondaryColor = cssConfig.SecondaryColor
-	if response.SecondaryColor == "" {
-		response.SecondaryColor = "#2c5282"
-	}
+	// The theme chooses the colors and the explicit members override them;
+	// model.ThemeColors owns that precedence so the credential display page
+	// resolves it the same way.
+	response.PrimaryColor, response.SecondaryColor = cssConfig.ThemeColors()
 	response.Theme = cssConfig.Theme
 	if response.Theme == "" {
 		response.Theme = "light"
 	}
-	response.CustomCSS = cssConfig.CustomCSS
 	response.CSSFile = cssConfig.CSSFile
 	response.LogoURL = cssConfig.LogoURL
 
@@ -304,6 +333,12 @@ func (c *Client) handleAuthorizationCodeGrant(ctx context.Context, req *TokenReq
 		return nil, ErrInvalidGrant
 	}
 
+	// Atomically mark code as forfeited — prevents double redemption (TOCTOU)
+	if err := c.cacheService.AuthContext.MarkCodeAsForfeited(ctx, authCtx.SessionID); err != nil {
+		c.log.Info("Authorization code already used or not found", "session_id", authCtx.SessionID, "error", err)
+		return nil, ErrInvalidGrant
+	}
+
 	// Authenticate client (includes static clients from config)
 	client, err := c.authenticateClient(ctx, req.ClientID, req.ClientSecret)
 	if err != nil {
@@ -335,13 +370,6 @@ func (c *Client) handleAuthorizationCodeGrant(ctx context.Context, req *TokenReq
 		}
 	}
 
-	// Mark code as forfeited
-	if err := c.cacheService.AuthContext.MarkCodeAsForfeited(ctx, authCtx.SessionID); err != nil {
-		c.log.Error(err, "Failed to forfeit code")
-		return nil, ErrServerError
-	}
-	authCtx.Forfeited = true
-
 	// Generate ID token
 	idToken, err := c.generateIDToken(ctx, authCtx, client)
 	if err != nil {
@@ -367,7 +395,7 @@ func (c *Client) handleAuthorizationCodeGrant(ctx context.Context, req *TokenReq
 	// claims as the id_token (with typ=at+jwt per RFC 9068). This allows
 	// the userinfo endpoint to be fully stateless: it validates the JWT
 	// signature and returns the embedded claims without any session lookup.
-	if c.cfg.Verifier.Outbound.OIDCProvider.EnableUserInfo {
+	if model.BoolVal(c.cfg.Verifier.Outbound.OIDCProvider.EnableUserInfo, true) {
 		accessToken, err := c.generateAccessToken(ctx, authCtx, client)
 		if err != nil {
 			c.log.Error(err, "Failed to generate access token")
@@ -523,7 +551,7 @@ func (c *Client) GetDiscoveryMetadata(ctx context.Context) (*DiscoveryMetadata, 
 		return nil, err
 	}
 	var userInfoEndpoint string
-	if c.cfg.Verifier.Outbound.OIDCProvider.EnableUserInfo {
+	if model.BoolVal(c.cfg.Verifier.Outbound.OIDCProvider.EnableUserInfo, true) {
 		userInfoEndpoint, err = join("/userinfo")
 		if err != nil {
 			return nil, err
@@ -533,9 +561,16 @@ func (c *Client) GetDiscoveryMetadata(ctx context.Context) (*DiscoveryMetadata, 
 	if err != nil {
 		return nil, err
 	}
-	registrationEndpoint, err := join("/register")
-	if err != nil {
-		return nil, err
+	// Left empty, and so omitted from the document, when the deployment has
+	// closed registration: the endpoint is not served, and advertising one
+	// that answers 404 sends every client that reads this document down a
+	// path that cannot work.
+	var registrationEndpoint string
+	if c.cfg.Verifier.Outbound.OIDCProvider.DynamicRegistrationEnabled() {
+		registrationEndpoint, err = join("/register")
+		if err != nil {
+			return nil, err
+		}
 	}
 
 	metadata := &DiscoveryMetadata{
@@ -602,8 +637,11 @@ func (c *Client) GetOIDCRequestObject(ctx context.Context, req *GetRequestObject
 		return nil, ErrSessionNotFound
 	}
 
-	// Check if session is expired
-	if time.Now().Unix() > session.ExpiresAt {
+	// Through sessionExpired so this boundary matches the one the
+	// direct-post handlers enforce. With > here and >= there, the verifier
+	// served a request object during the exact second it would refuse the
+	// response to it.
+	if sessionExpired(session) {
 		return nil, ErrSessionExpired
 	}
 
@@ -620,7 +658,7 @@ func (c *Client) GetOIDCRequestObject(ctx context.Context, req *GetRequestObject
 	}
 
 	// Create and sign request object using DCQL from session
-	signedJWT, err := c.CreateRequestObject(ctx, session.SessionID, session.DCQLQuery, nonce)
+	signedJWT, err := c.CreateRequestObject(ctx, session.SessionID, session.DCQLQuery, nonce, nil)
 	if err != nil {
 		c.log.Error(err, "Failed to create request object")
 		return nil, ErrServerError
@@ -635,7 +673,11 @@ func (c *Client) GetOIDCRequestObject(ctx context.Context, req *GetRequestObject
 
 // DirectPostRequest represents a direct_post callback from a wallet
 type DirectPostRequest struct {
-	State                  string `json:"state" form:"state" binding:"required" validate:"required,max=256,printascii"`
+	// Not binding:"required": with response_mode=direct_post.jwt the wallet
+	// posts only `response`, and state travels inside that JWE (OpenID4VP 1.0
+	// 8.3.1). Requiring it here rejected a conformant wallet before anything
+	// could be decrypted. ProcessDirectPost requires one of state/response.
+	State                  string `json:"state" form:"state" validate:"omitempty,max=256,printascii"`
 	VPToken                string `json:"vp_token" form:"vp_token" validate:"omitempty"`                               // For standard direct_post (JWT, can be very large)
 	PresentationSubmission string `json:"presentation_submission" form:"presentation_submission" validate:"omitempty"` // For standard direct_post (JSON, can be large)
 	Response               string `json:"response" form:"response" validate:"omitempty"`                               // For DC API encrypted JWT response (can be very large)
@@ -646,10 +688,97 @@ type DirectPostResponse struct {
 	RedirectURI string
 }
 
+// resolveDirectPost returns the state this response belongs to, and the VP
+// token when it arrived encrypted.
+//
+// response_mode=direct_post.jwt posts a single `response` parameter holding a
+// JWE; state and vp_token are inside it (OpenID4VP 1.0 8.3.1). Plain
+// direct_post posts them as form fields. Both reach this endpoint, so the
+// encrypted case is opened here rather than assumed away.
+//
+// The decryption mirrors VerificationDirectPost, which has done this correctly
+// for the non-OIDC endpoint all along: the kid in the JWE header names the
+// ephemeral key cached for the session.
+func (c *Client) resolveDirectPost(ctx context.Context, req *DirectPostRequest) (state, vpToken string, err error) {
+	if req.Response == "" {
+		if req.State == "" {
+			c.log.Error(nil, "direct_post has neither state nor an encrypted response")
+			return "", "", ErrInvalidRequest
+		}
+		return req.State, "", nil
+	}
+
+	kid, err := jose.ExtractKIDFromCompactJWT(req.Response)
+	if err != nil {
+		c.log.Error(err, "failed to read the kid from the encrypted response")
+		return "", "", fmt.Errorf("encrypted response has no usable kid: %w", err)
+	}
+
+	privateEphemeralJWK, found := c.cacheService.EphemeralEncryptionKey.Get(ctx, kid)
+	if !found {
+		c.log.Debug("no ephemeral key for the encrypted response", "kid", kid)
+		return "", "", errors.New("ephemeral key not found for the encrypted response")
+	}
+
+	decrypted, err := jwe.Decrypt([]byte(req.Response), jwe.WithKey(jwa.ECDH_ES(), privateEphemeralJWK))
+	if err != nil {
+		c.log.Error(err, "failed to decrypt the direct_post response", "kid", kid)
+		return "", "", fmt.Errorf("failed to decrypt the response: %w", err)
+	}
+
+	vpResponse := openid4vp.VPResponse{}
+	if err := json.Unmarshal(decrypted, &vpResponse); err != nil {
+		c.log.Error(err, "failed to parse the decrypted direct_post response")
+		return "", "", fmt.Errorf("failed to parse the decrypted response: %w", err)
+	}
+
+	if vpResponse.State == "" {
+		c.log.Error(nil, "decrypted direct_post response carries no state")
+		return "", "", ErrInvalidRequest
+	}
+
+	// The state must name the session this JWE was encrypted FOR. Decryption
+	// alone proves nothing about that: the ephemeral public key is published
+	// in the request object's client_metadata.jwks, so anyone who can fetch a
+	// request object can encrypt to it. Without this, a payload encrypted to
+	// one session's key could carry another session's state and be processed
+	// against it.
+	//
+	// In this flow the two are the same value - the request object sets
+	// state = sessionID and the key is cached under sessionID, which is the
+	// kid the wallet echoes back.
+	if vpResponse.State != kid {
+		c.log.Error(nil, "encrypted direct_post state does not match the key it was encrypted to", "kid", kid, "state", vpResponse.State)
+		return "", "", errors.New("the encrypted response names a different session than the key it was encrypted to")
+	}
+
+	// This flow maps one credential to the OIDC claims it issues, so several
+	// would leave nothing to choose between them. Refuse rather than pick.
+	tokens := make([]string, 0, len(vpResponse.VPToken))
+	for _, credentialTokens := range vpResponse.VPToken {
+		tokens = append(tokens, credentialTokens...)
+	}
+	if len(tokens) != 1 {
+		c.log.Error(nil, "encrypted direct_post did not carry exactly one VP token", "count", len(tokens), "state", vpResponse.State)
+		return "", "", fmt.Errorf("expected exactly one VP token in the encrypted response, got %d", len(tokens))
+	}
+
+	return vpResponse.State, tokens[0], nil
+}
+
 // ProcessDirectPost processes a direct_post response from a wallet
 func (c *Client) ProcessDirectPost(ctx context.Context, req *DirectPostRequest) (*DirectPostResponse, error) {
-	// Get session by state
-	session, err := c.cacheService.AuthContext.GetByID(ctx, req.State)
+	// An encrypted response has to be opened before anything in it can be
+	// used - including the state this session is looked up by.
+	state, encryptedVPToken, err := c.resolveDirectPost(ctx, req)
+	if err != nil {
+		return nil, err
+	}
+
+	// Get session by state. In this flow state IS the session id: the request
+	// object sets state = sessionID, and the ephemeral key is cached under the
+	// same value, which is why the kid in the JWE header resolves it.
+	session, err := c.cacheService.AuthContext.GetByID(ctx, state)
 	if err != nil {
 		return nil, ErrSessionNotFound
 	}
@@ -657,18 +786,25 @@ func (c *Client) ProcessDirectPost(ctx context.Context, req *DirectPostRequest) 
 		return nil, ErrSessionNotFound
 	}
 
+	// The presentation deadline, enforced where the presentation actually
+	// arrives.
+	//
+	// GetOIDCRequestObject checks ExpiresAt when it SERVES the request
+	// object, which only bounds when a wallet may start. A wallet that
+	// fetched a second before the deadline could post its response any time
+	// until the cache evicted the session - at least fifteen minutes, and
+	// longer once the retention follows the configured window. So the
+	// timeout bounded the wrong half of the flow.
+	if sessionExpired(session) {
+		c.log.Info("Direct post for an expired session", "session_id", session.SessionID)
+		return nil, ErrSessionExpired
+	}
+
 	var vpToken string
 	var presentationSubmission any
 
-	// Check if this is a DC API response (encrypted JWT) or standard form-encoded
-	if req.Response != "" {
-		// DC API response - should be an encrypted JWT (JWE)
-		c.log.Debug("Processing DC API encrypted response", "state", req.State)
-
-		// TODO: Implement JWT decryption using session ephemeral keys
-		// The response parameter contains a JWE that must be decrypted before use.
-		c.log.Error(nil, "DC API response decryption not yet implemented")
-		return nil, fmt.Errorf("DC API encrypted response handling not yet implemented")
+	if encryptedVPToken != "" {
+		vpToken = encryptedVPToken
 	} else if req.VPToken != "" {
 		// Standard direct_post with form-encoded parameters
 		vpToken = req.VPToken
@@ -686,7 +822,25 @@ func (c *Client) ProcessDirectPost(ctx context.Context, req *DirectPostRequest) 
 	}
 
 	// Validate and parse VP token
-	c.log.Debug("Processing VP token", "state", req.State, "vp_token_length", len(vpToken))
+	c.log.Debug("Processing VP token", "state", state, "vp_token_length", len(vpToken))
+
+	// Every W3C VC 2.0 document in the response is VERIFIED before any claim
+	// in it is read.
+	//
+	// This flow verifies nothing for any format, which is a gap of its own -
+	// but it is not a licence to add another unverified one. Making W3C
+	// usable here means an arbitrary JSON-LD document would otherwise have
+	// its credentialSubject mapped into the session, with nothing checking
+	// who signed it or whether the holder was present.
+	//
+	// Unconditional rather than gated on detectCredentialFormat: a DCQL
+	// response is a JSON object too, so that detector calls the ENVELOPE a
+	// W3C credential. verifyVC20ForOIDC asks which documents are actually in
+	// there and does nothing when the answer is none.
+	if err := c.verifyVC20ForOIDC(ctx, session, vpToken); err != nil {
+		c.log.Error(err, "W3C VC verification failed on the OIDC direct-post path", "state", state)
+		return nil, ErrInvalidVP
+	}
 
 	// Extract and map claims from VP token
 	oidcClaims, err := c.extractAndMapClaims(ctx, vpToken, strings.Join(session.Scopes, " "))
@@ -710,6 +864,17 @@ func (c *Client) ProcessDirectPost(ctx context.Context, req *DirectPostRequest) 
 	// Check if user requested credential display
 	if session.ShowCredentialDetails {
 		session.Status = cache.SessionStatusAwaitingPresentation
+
+		// The presentation is in; what follows is a person reading a
+		// credential display and deciding. Reusing the presentation
+		// deadline for that left a wallet that answered just before it with
+		// no time to review at all - presentation_timeout is documented as
+		// the time the WALLET has, and this is a different step.
+		//
+		// So the confirmation gets a window of its own, the same length.
+		// One operator-set interaction timeout, applied to each interaction
+		// rather than to both together.
+		session.ExpiresAt = time.Now().Add(c.cfg.Verifier.Inbound.OpenID4VP.GetPresentationTimeout()).Unix()
 
 		if err := c.cacheService.AuthContext.Update(ctx, session); err != nil {
 			c.log.Error(err, "Failed to update session")
@@ -749,11 +914,26 @@ func (c *Client) ProcessDirectPost(ctx context.Context, req *DirectPostRequest) 
 
 	c.log.Info("VP processed successfully", "session_id", session.SessionID, "claims_count", len(oidcClaims))
 
-	// Do NOT return redirect_uri here. The browser's /authorize page polls
-	// for session status and handles the redirect to the RP. Returning
-	// redirect_uri would cause the wallet to also redirect, consuming the
-	// authorization code before the browser can use it.
-	return &DirectPostResponse{}, nil
+	// Cross-device (QR / native wallet): the /authorize page is still
+	// polling and will redirect the original browser to the RP. Returning
+	// redirect_uri here would also send the wallet there and race on the
+	// one-time authorization code.
+	//
+	// Same-device web wallet: the user left /authorize, so nothing is
+	// polling. Return the RP callback so the wallet can navigate there.
+	if !session.WalletFollowsRedirect {
+		return &DirectPostResponse{}, nil
+	}
+
+	redirectURI, err := authorizationCodeRedirectURI(session)
+	if err != nil {
+		c.log.Error(err, "Failed to parse redirect URI")
+		return nil, ErrServerError
+	}
+
+	return &DirectPostResponse{
+		RedirectURI: redirectURI,
+	}, nil
 }
 
 // CallbackRequest represents a callback request
@@ -824,7 +1004,7 @@ func (c *Client) ProcessCallback(ctx context.Context, req *CallbackRequest) (*Ca
 // GetQRCodeRequest represents a request for a QR code image
 type GetQRCodeRequest struct {
 	SessionID  string `json:"-" uri:"session_id" validate:"required,max=128,printascii"`
-	WalletName string `json:"-" form:"wallet" validate:"omitempty,max=128,printascii"` // Optional: generate QR for a specific web wallet
+	WalletName string `json:"-" form:"wallet" validate:"omitempty,max=128"` // Optional: generate QR for a specific web wallet (display names may contain non-ASCII)
 }
 
 // GetQRCodeResponse contains the QR code image data
@@ -858,20 +1038,20 @@ func (c *Client) GetQRCode(ctx context.Context, req *GetQRCodeRequest) (*GetQRCo
 			return nil, fmt.Errorf("failed to construct request object path: %w", err)
 		}
 
-		host, err := helpers.HostFromURL(c.cfg.Verifier.PublicURL)
+		qrClientID, err := c.cfg.Verifier.VerifierClientID(c.pkiSigningCert)
 		if err != nil {
-			return nil, fmt.Errorf("failed to extract host from PublicURL: %w", err)
+			return nil, fmt.Errorf("failed to determine verifier client_id: %w", err)
 		}
 
 		q := url.Values{}
-		q.Set("client_id", fmt.Sprintf("x509_san_dns:%s", host))
+		q.Set("client_id", qrClientID)
 		q.Set("request_uri", requestObjectPath)
 		qrData = walletBaseURL + "?" + q.Encode()
 	} else {
 		// Standard flow: generate QR for openid4vp:// URI (native wallet)
-		host, err := helpers.HostFromURL(c.cfg.Verifier.PublicURL)
+		qrClientID, err := c.cfg.Verifier.VerifierClientID(c.pkiSigningCert)
 		if err != nil {
-			return nil, fmt.Errorf("failed to extract host from PublicURL: %w", err)
+			return nil, fmt.Errorf("failed to determine verifier client_id: %w", err)
 		}
 
 		// Construct request_uri with path parameter (matching the OIDC
@@ -882,9 +1062,8 @@ func (c *Client) GetQRCode(ctx context.Context, req *GetQRCodeRequest) (*GetQRCo
 			return nil, fmt.Errorf("failed to construct request object path: %w", err)
 		}
 
-		oidc4vpClientID := fmt.Sprintf("x509_san_dns:%s", host)
 		q := url.Values{}
-		q.Set("client_id", oidc4vpClientID)
+		q.Set("client_id", qrClientID)
 		q.Set("request_uri", requestObjectPath)
 		qrData = "openid4vp://cb?" + q.Encode()
 	}
@@ -929,25 +1108,55 @@ func (c *Client) PollSession(ctx context.Context, req *PollSessionRequest) (*Pol
 		return nil, ErrSessionNotFound
 	}
 
+	// A session past its deadline polls as expired, not pending.
+	//
+	// The stored Status is only written when something happens TO the
+	// session, and a deadline passing is not an event anyone writes - so
+	// an abandoned session kept reporting "pending" for as long as the
+	// auth-context cache held it, which this PR deliberately lengthens.
+	// The page would wait on a session the direct-post handlers had
+	// already started refusing.
+	//
+	// A completed session still reports what it completed as: the check
+	// comes after none of the terminal states, so it only ever reclassifies
+	// one that is still waiting.
+	if sessionExpired(session) && !sessionStatusIsTerminal(session.Status) {
+		return &PollSessionResponse{Status: string(cache.SessionStatusExpired)}, nil
+	}
+
 	response := &PollSessionResponse{
 		Status: string(session.Status),
 	}
 
 	// If code is issued, provide redirect URI
 	if session.Status == cache.SessionStatusCodeIssued {
-		u, err := url.Parse(session.RedirectURI)
+		redirectURI, err := authorizationCodeRedirectURI(session)
 		if err != nil {
 			c.log.Error(err, "Failed to parse redirect URI")
 			return nil, ErrServerError
 		}
-		q := u.Query()
-		q.Set("code", session.Code)
-		q.Set("state", session.State)
-		u.RawQuery = q.Encode()
-		response.RedirectURI = u.String()
+		response.RedirectURI = redirectURI
 	}
 
 	return response, nil
+}
+
+// authorizationCodeRedirectURI builds the RP callback URL with the issued
+// authorization code and original state. Empty when the session has no
+// redirect_uri (the wallet then stays put; the poller has nothing to follow).
+func authorizationCodeRedirectURI(session *cache.AuthorizationContext) (string, error) {
+	if session == nil || session.RedirectURI == "" {
+		return "", nil
+	}
+	u, err := url.Parse(session.RedirectURI)
+	if err != nil {
+		return "", err
+	}
+	q := u.Query()
+	q.Set("code", session.Code)
+	q.Set("state", session.State)
+	u.RawQuery = q.Encode()
+	return u.String(), nil
 }
 
 // UserInfoRequest represents a UserInfo endpoint request
@@ -963,7 +1172,7 @@ type UserInfoResponse map[string]any
 // The endpoint is fully stateless: it validates the JWT signature and expiration
 // using the same signing key that issued the token, then returns the embedded claims.
 func (c *Client) GetUserInfo(ctx context.Context, req *UserInfoRequest) (UserInfoResponse, error) {
-	if !c.cfg.Verifier.Outbound.OIDCProvider.EnableUserInfo {
+	if !model.BoolVal(c.cfg.Verifier.Outbound.OIDCProvider.EnableUserInfo, true) {
 		return nil, ErrRequestNotSupported
 	}
 
@@ -1031,19 +1240,14 @@ func (c *Client) matchRedirectURI(registered []string, reqURI string) bool {
 // buildOpenID4VPAuthzRequest constructs an OpenID4VP authorization request URL
 // with a request_uri pointing to the request-object endpoint as a path parameter.
 // It returns the full authorization request URL and the query parameters used.
-func buildOpenID4VPAuthzRequest(publicURL, sessionID string) (string, url.Values, error) {
+func buildOpenID4VPAuthzRequest(publicURL, sessionID, clientID string) (string, url.Values, error) {
 	requestObjectPath, err := url.JoinPath(publicURL, "verification", "request-object", sessionID)
 	if err != nil {
 		return "", nil, fmt.Errorf("construct request object path: %w", err)
 	}
 
-	host, err := helpers.HostFromURL(publicURL)
-	if err != nil {
-		return "", nil, fmt.Errorf("extract host from PublicURL: %w", err)
-	}
-
 	q := url.Values{}
-	q.Set("client_id", fmt.Sprintf("x509_san_dns:%s", host))
+	q.Set("client_id", clientID)
 	q.Set("request_uri", requestObjectPath)
 	return "openid4vp://cb?" + q.Encode(), q, nil
 }

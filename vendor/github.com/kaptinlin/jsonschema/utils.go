@@ -3,11 +3,12 @@ package jsonschema
 import (
 	"fmt"
 	"maps"
-	"math/big"
 	"net/url"
 	"path"
 	"reflect"
 	"strings"
+
+	"github.com/kaptinlin/jsonpointer"
 )
 
 // replace substitutes placeholders in a template string with actual parameter values.
@@ -34,20 +35,21 @@ func mergeStringMaps(map1, map2 map[string]bool) map[string]bool {
 
 // getDataType identifies the JSON schema type for a given Go value.
 func getDataType(v any) string {
-	switch v := v.(type) {
+	if number, ok := numberRat(v); ok {
+		if number == nil {
+			return "unknown"
+		}
+		if number.IsInt() {
+			return "integer"
+		}
+		return "number"
+	}
+
+	switch v.(type) {
 	case nil:
 		return "null"
 	case bool:
 		return "boolean"
-	case float32, float64:
-		// Convert to big.Float to check if it can be considered an integer
-		bigFloat := new(big.Float).SetFloat64(reflect.ValueOf(v).Float())
-		if _, acc := bigFloat.Int(nil); acc == big.Exact {
-			return "integer"
-		}
-		return "number"
-	case int, int8, int16, int32, int64, uint, uint8, uint16, uint32, uint64:
-		return "integer"
 	case string:
 		return "string"
 	case []any:
@@ -72,21 +74,21 @@ func getDataTypeReflect(v any) string {
 		}
 		rv = rv.Elem()
 	}
+	if number, ok := numberRat(rv.Interface()); ok {
+		if number == nil {
+			return "unknown"
+		}
+		if number.IsInt() {
+			return "integer"
+		}
+		return "number"
+	}
 
 	switch rv.Kind() {
 	case reflect.Invalid:
 		return "null"
 	case reflect.Bool:
 		return "boolean"
-	case reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64,
-		reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64:
-		return "integer"
-	case reflect.Float32, reflect.Float64:
-		f := rv.Float()
-		if f == float64(int64(f)) {
-			return "integer"
-		}
-		return "number"
 	case reflect.String:
 		return "string"
 	case reflect.Slice, reflect.Array:
@@ -148,6 +150,11 @@ func isAbsoluteURI(rawURL string) bool {
 	return err == nil && u.Scheme != "" && u.Host != ""
 }
 
+func hasURIScheme(rawURL string) bool {
+	u, err := url.Parse(rawURL)
+	return err == nil && u.Scheme != ""
+}
+
 // getBaseURI extracts the base URL from an $id URI, falling back if not valid.
 func getBaseURI(id string) string {
 	if id == "" {
@@ -182,7 +189,11 @@ func splitRef(ref string) (baseURI string, anchor string) {
 	return ref, ""
 }
 
-// isJSONPointer checks if a string is a JSON Pointer.
+// isJSONPointer checks if a non-empty string is a valid JSON Pointer.
 func isJSONPointer(s string) bool {
-	return strings.HasPrefix(s, "/")
+	if s == "" {
+		return false
+	}
+	_, err := jsonpointer.Parse(s)
+	return err == nil
 }

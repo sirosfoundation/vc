@@ -96,18 +96,26 @@ func (r *EvaluationRequest) GetEffectiveAction() string {
 		return string(RolePIDProvider)
 	}
 
-	// For mDL documents, use mDL-specific policy
-	if r.DocType == "org.iso.18013.5.1.mDL" {
+	// For mDoc documents (any DocType — DocType is an ISO 18013-5 concept),
+	// route to mdoc-issuer/mdoc-verifier policy for IACA validation.
+	// mDL is a special case with its own policy name for backward compat.
+	if r.DocType != "" {
 		if r.Role == RoleIssuer || r.Role == RoleCredentialIssuer {
-			return "mdl-issuer"
+			if r.DocType == "org.iso.18013.5.1.mDL" {
+				return "mdl-issuer"
+			}
+			return "mdoc-issuer"
 		}
 		if r.Role == RoleVerifier || r.Role == RoleCredentialVerifier {
-			return "mdl-verifier"
+			if r.DocType == "org.iso.18013.5.1.mDL" {
+				return "mdl-verifier"
+			}
+			return "mdoc-verifier"
 		}
 	}
 
 	// For credential issuers, use credential-issuer policy
-	if (r.Role == RoleIssuer || r.Role == RoleCredentialIssuer) && (r.CredentialType != "" || r.DocType != "") {
+	if (r.Role == RoleIssuer || r.Role == RoleCredentialIssuer) && r.CredentialType != "" {
 		return string(RoleCredentialIssuer)
 	}
 
@@ -138,6 +146,20 @@ type KeyResolver interface {
 	ResolveKey(ctx context.Context, verificationMethod string) (crypto.PublicKey, error)
 }
 
+// DID document verification relationships a key can be authorized for.
+const (
+	RelationshipAuthentication  = "authentication"
+	RelationshipAssertionMethod = "assertionMethod"
+)
+
+// RelationshipKeyResolver is a KeyResolver that can also say whether the DID document
+// authorizes the verification method for a relationship, and names the method's own DID
+// as its controller. Resolving a key is not that: a method listed in a document without
+// the relationship may still be a key of the DID, but not one that may authenticate as it.
+type RelationshipKeyResolver interface {
+	ResolveKeyFor(ctx context.Context, verificationMethod, relationship string) (crypto.PublicKey, error)
+}
+
 // CombinedTrustService combines evaluation and resolution capabilities.
 // This is the full interface for trust management across all credential formats.
 type CombinedTrustService interface {
@@ -149,10 +171,8 @@ type CombinedTrustService interface {
 // This is a convenience constructor.
 func NewEvaluationRequest(subjectID string, keyType KeyType, key any) *EvaluationRequest {
 	return &EvaluationRequest{
-		EvaluationRequest: trustapi.EvaluationRequest{
-			SubjectID: subjectID,
-			KeyType:   keyType,
-			Key:       key,
-		},
+		SubjectID: subjectID,
+		KeyType:   keyType,
+		Key:       key,
 	}
 }

@@ -6,6 +6,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
+	"slices"
 	"strings"
 	"time"
 
@@ -13,6 +15,9 @@ import (
 	"github.com/SUNET/vc/internal/apigw/db"
 	"github.com/SUNET/vc/internal/gen/issuer/apiv1_issuer"
 	"github.com/SUNET/vc/internal/gen/registry/apiv1_registry"
+	"github.com/SUNET/vc/pkg/bbs"
+	pkgcache "github.com/SUNET/vc/pkg/cache"
+	"github.com/SUNET/vc/pkg/credential"
 	"github.com/SUNET/vc/pkg/crypto"
 	"github.com/SUNET/vc/pkg/helpers"
 	"github.com/SUNET/vc/pkg/jose"
@@ -20,6 +25,9 @@ import (
 	"github.com/SUNET/vc/pkg/model"
 	"github.com/SUNET/vc/pkg/oauth2"
 	"github.com/SUNET/vc/pkg/openid4vci"
+
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/metric"
 )
 
 // ResolveIdentifier resolves an identifier string from authentication claims.
@@ -56,10 +64,15 @@ func (c *Client) ResolveIdentifier(ctx context.Context, authenticSource string, 
 }
 
 // requireIdentifier validates that a non-empty identifier exists for data sources
-// that require it. Assertion-based issuance allows an empty identifier because
-// all data comes from the trusted IdP claims.
+// that require it. Assertion-based, datastore-based, and presentation-based
+// issuance allow an empty identifier because the data comes from trusted
+// sources (IdP claims, pre-uploaded documents, or a verified presented
+// credential) rather than identity-mapped lookups.
 func requireIdentifier(identifier string, dataSource model.DataSourceType) (string, error) {
-	if identifier == "" && dataSource != model.DataSourceAssertion {
+	if identifier == "" &&
+		dataSource != model.DataSourceAssertion &&
+		dataSource != model.DataSourceDatastore &&
+		dataSource != model.DataSourcePresentation {
 		return "", errors.New("no identifier in auth context")
 	}
 	return identifier, nil
@@ -75,8 +88,8 @@ func requireIdentifier(identifier string, dataSource model.DataSourceType) (stri
 // (e.g., authResp.IDToken.Subject for OIDC, assertion.NameID for SAML) that
 // should be tried when the transformed claims don't contain the expected keys.
 func (c *Client) ResolveVCIIdentifier(ctx context.Context, authCtx *cache.AuthorizationContext, claims map[string]any, fallbacks ...string) (string, error) {
-	if authCtx.Identifier != "" {
-		return authCtx.Identifier, nil
+	if authCtx.AuthenticSourcePersonID != "" {
+		return authCtx.AuthenticSourcePersonID, nil
 	}
 
 	if authCtx.DataSource == string(model.DataSourceAssertion) {
@@ -200,17 +213,26 @@ func (c *Client) VCINonce(ctx context.Context) (*openid4vci.NonceResponse, error
 
 // VCICredential implements OpenID4VCI credential issuance endpoint
 //
+// The two media types are the two halves of §8.3. A request may arrive as
+// application/jwt - a JWE encrypted to a key from
+// credential_request_encryption.jwks - and a response is returned as
+// application/jwt whenever the request carried
+// credential_response_encryption. A generated client that only knows about
+// application/json cannot find the encrypted path, and will reject the
+// response to a request that asked for one.
+//
 //	@Summary		VCICredential
 //	@ID				create-credential
-//	@Description	Create credential endpoint
+//	@Description	Create credential endpoint. Accepts a plain JSON Credential Request, or an OpenID4VCI 1.0 section 8.3 encrypted Credential Request as a JWE (application/jwt). Returns the Credential Response as JSON, or as a JWE (application/jwt) when the request supplied credential_response_encryption.
 //	@Tags			vc-platform
-//	@Accept			json
-//	@Produce		json
+//	@Accept			json,application/jwt
+//	@Produce		json,application/jwt
 //	@Success		200	{object}	apiv1_issuer.MakeSDJWTReply		"Success"
 //	@Failure		400	{object}	helpers.ErrorResponse			"Bad Request"
 //	@Param			req	body		openid4vci.CredentialRequest	true	" "
 //	@Router			/credential [post]
 func (c *Client) VCICredential(ctx context.Context, req *openid4vci.CredentialRequest) (*openid4vci.CredentialResponse, error) {
+	start := time.Now()
 	c.log.Debug("VCICredential request", "credential_identifier", req.CredentialIdentifier, "credential_configuration_id", req.CredentialConfigurationID)
 	// Validate DPoP JWT signature and claims first, before checking JTI replay.
 	// This prevents attackers from poisoning the JTI cache with forged tokens.
@@ -265,41 +287,110 @@ func (c *Client) VCICredential(ctx context.Context, req *openid4vci.CredentialRe
 		return nil, err
 	}
 
-	// Match a scope from the authorization context to a known credential constructor
-	scope, _, err := c.matchScope(authContext.Scopes)
+	// Scope, configuration and format together: they are three answers to
+	// one question - which credential is this request for - and resolving
+	// them apart is how they came to disagree.
+	scope, configurationID, format, err := c.selectScope(req, authContext)
 	if err != nil {
-		c.log.Error(err, "no matching scope in auth context")
 		return nil, err
 	}
 
 	document := &model.CompleteDocument{}
+	var openingSource map[string]any
 
 	// For child sessions created in the pre-auth multi-client flow, use the
 	// source session ID (the original pre-auth code) for document lookup.
 	docSessionID := docLookupSessionID(authContext)
 
 	c.log.Debug("VCICredential: retrieving credential data", "auth_provider", authContext.AuthProvider, "scope", scope, "session_id", authContext.SessionID, "doc_session_id", docSessionID)
-	// Retrieve credential data based on the auth provider used during authorization
-	switch authContext.AuthProvider {
-	case model.AuthProviderOpenID4VP, model.AuthProviderSAML, model.AuthProviderOIDC:
-		// Session-based auth providers: retrieve from session cache
-		docs, ok := c.cacheService.Document.Get(ctx, docSessionID)
-		if !ok || len(docs) == 0 {
-			c.log.Error(nil, "no documents found in cache for session", "session_id", docSessionID)
-			return nil, errors.New("no documents found for session " + docSessionID)
+
+	// Presentation-source scopes derive their whole document from the
+	// presented credential's claims (already stashed on
+	// authContext.VerifiedClaims by VerificationDirectPost). No cache lookup.
+	// Also requires DataSource=="presentation" so a scope configured in
+	// multiple sources doesn't route non-presentation flows through here.
+	if pScope, ok := c.cfg.APIGW.DataSources.Presentation.Scopes[scope]; ok && authContext.DataSource == string(model.DataSourcePresentation) {
+		docData, err := c.buildPresentationDocument(scope, pScope, authContext, time.Now())
+		if err != nil {
+			return nil, err
 		}
-		if len(docs) > 1 {
-			c.log.Info("multiple documents in cache for session, using first", "session_id", docSessionID, "count", len(docs))
+		document = &model.CompleteDocument{DocumentData: docData}
+	} else {
+		// Retrieve credential data based on the auth provider used during authorization
+		switch authContext.AuthProvider {
+		case model.AuthProviderOpenID4VP, model.AuthProviderSAML, model.AuthProviderOIDC, model.AuthProviderDatastore:
+			// Session-based auth providers: retrieve from session cache
+			docs, ok := c.cacheService.Document.Get(ctx, docSessionID)
+			if !ok || len(docs) == 0 {
+				c.log.Error(nil, "no documents found in cache for session", "session_id", docSessionID)
+				return nil, errors.New("no documents found for session " + docSessionID)
+			}
+			if len(docs) > 1 {
+				c.log.Info("multiple documents in cache for session, using first", "session_id", docSessionID, "count", len(docs))
+			}
+			for _, doc := range docs {
+				document = doc
+				break
+			}
+			if document == nil || document.DocumentData == nil {
+				return nil, errors.New("cached document is empty for session " + docSessionID)
+			}
+		default:
+			return nil, fmt.Errorf("unsupported or missing auth provider: %q", authContext.AuthProvider)
 		}
-		for _, doc := range docs {
-			document = doc
-			break
+
+		// Before the derivations below replace the document: an opening
+		// reads the source's claims, not the credential's.
+		openingSource = openingSourceClaims(authContext, document)
+
+		// Apply the scope's configured derivations to the cached document.
+		// Presentation is handled above (its derivations run against
+		// VerifiedClaims, not against the assembled doc). Assertion sources
+		// already apply derivations in the SAML ACS / OIDC callback before
+		// caching the document, so re-running them here would double-transform
+		// values (e.g. yyyymmdd_to_iso parsing an already-ISO date).
+		if authContext.DataSource != string(model.DataSourceAssertion) {
+			if derivs := c.cfg.APIGW.DataSources.DerivationsForSource(scope, model.DataSourceType(authContext.DataSource)); len(derivs) > 0 {
+				// Deep-clone the cached document before applying/merging:
+				// MergeNestedClaims writes into existing nested maps, so a
+				// shallow maps.Clone would still share nested references
+				// (e.g. the "identity" sub-map) with the cache and let a
+				// derivation targeting a dotted path corrupt it.
+				docData := credential.CloneNestedClaims(document.DocumentData)
+
+				// What the holder PROVED, kept aside before derivations
+				// run. A derivation writing one of these destinations -
+				// birth_date computed from another stored field, say -
+				// would otherwise replace a verified value with a stored
+				// one, and the credential would assert something that was
+				// never presented.
+				proved := provedClaims(docData, document.PresentedClaims)
+
+				// Pinned, not merely restored afterwards: each step's
+				// output feeds the next, so a dependent derivation must
+				// read the verified value rather than one a previous step
+				// computed over it.
+				derived, replaced, err := credential.ApplyDerivationsReplacing(derivs, docData, time.Now(), proved)
+				if err != nil {
+					return nil, err
+				}
+				credential.MergeDerived(docData, derived, replaced)
+
+				// Reapplied last. The configuration says these claims come
+				// from the presentation, so they win - but a derivation
+				// aiming at one is a configuration mistake worth seeing,
+				// not something to resolve in silence.
+				for _, claim := range restoreProvedClaims(docData, derived, proved) {
+					c.log.Warn("a derivation targets a claim copied from the presentation; the presented value wins",
+						"scope", scope, "claim", claim)
+				}
+				document = &model.CompleteDocument{
+					Meta:               document.Meta,
+					IdentityMappingIDs: document.IdentityMappingIDs,
+					DocumentData:       docData,
+				}
+			}
 		}
-		if document == nil || document.DocumentData == nil {
-			return nil, errors.New("cached document is empty for session " + docSessionID)
-		}
-	default:
-		return nil, fmt.Errorf("unsupported or missing auth provider: %q", authContext.AuthProvider)
 	}
 
 	documentData, err := json.Marshal(document.DocumentData)
@@ -307,34 +398,31 @@ func (c *Client) VCICredential(ctx context.Context, req *openid4vci.CredentialRe
 		return nil, err
 	}
 
-	// Extract JWK from proof (singular) or proofs (plural/batch)
-	var jwk *apiv1_issuer.Jwk
+	// Extract JWKs from proof (singular) or proofs (plural/batch)
+	var jwks []*apiv1_issuer.Jwk
 	if req.Proof != nil {
-		jwk, err = req.Proof.ExtractJWK()
+		jwk, err := req.Proof.ExtractJWK()
 		if err != nil {
 			c.log.Error(err, "failed to extract JWK from proof")
 			return nil, &openid4vci.Error{Err: openid4vci.ErrInvalidProof, ErrorDescription: err.Error()}
 		}
+		jwks = []*apiv1_issuer.Jwk{jwk}
 	} else if req.Proofs != nil {
-		jwk, err = req.Proofs.ExtractJWK()
+		maxBatch := 1
+		if c.issuerMetadata.BatchCredentialIssuance != nil && c.issuerMetadata.BatchCredentialIssuance.BatchSize > 0 {
+			maxBatch = c.issuerMetadata.BatchCredentialIssuance.BatchSize
+		}
+
+		jwks, err = req.Proofs.ExtractAllJWKs(maxBatch)
 		if err != nil {
-			c.log.Error(err, "failed to extract JWK from proofs")
+			c.log.Error(err, "failed to extract JWKs from proofs")
 			return nil, &openid4vci.Error{Err: openid4vci.ErrInvalidProof, ErrorDescription: err.Error()}
 		}
 	} else {
 		return nil, &openid4vci.Error{Err: openid4vci.ErrInvalidProof, ErrorDescription: "proof or proofs parameter is required"}
 	}
-
-	// Verify proof of possession per OID4VCI Appendix F.4
-	pubKey, err := jwkProtoToPublicKey(jwk)
-	if err != nil {
-		desc := "invalid key in proof"
-		// Detect kid-only references that lack embedded key material
-		if jwk.X == "" && jwk.Y == "" && jwk.N == "" && jwk.E == "" && jwk.Kid != "" {
-			desc = "proof contains only a key reference (kid) without embedded key material; key resolution is not supported"
-		}
-		c.log.Error(err, "failed to convert proof JWK to public key")
-		return nil, &openid4vci.Error{Err: openid4vci.ErrInvalidProof, ErrorDescription: desc}
+	if err := c.requireAdvertisedProofType(scope, req.ProofType()); err != nil {
+		return nil, err
 	}
 
 	// Resolve the expected c_nonce: extract nonce from the proof and check if
@@ -344,6 +432,8 @@ func (c *Client) VCICredential(ctx context.Context, req *openid4vci.CredentialRe
 		proofNonce = openid4vci.ProofJWTToken(req.Proof.JWT).ExtractNonce()
 	} else if req.Proofs != nil && len(req.Proofs.JWT) > 0 {
 		proofNonce = req.Proofs.JWT[0].ExtractNonce()
+	} else if req.Proofs != nil && len(req.Proofs.Attestation) > 0 {
+		proofNonce = req.Proofs.Attestation[0].ExtractNonce()
 	}
 
 	// Determine which nonce to validate against.
@@ -373,16 +463,48 @@ func (c *Client) VCICredential(ctx context.Context, req *openid4vci.CredentialRe
 		CNonce:   expectedNonce,
 		Audience: c.issuerMetadata.CredentialIssuer,
 	}
-	if req.Proof != nil && req.Proof.ProofType == "jwt" {
-		proofJWT := openid4vci.ProofJWTToken(req.Proof.JWT)
-		if verifyErr := proofJWT.Verify(pubKey, verifyOpts); verifyErr != nil {
-			c.log.Error(verifyErr, "proof JWT verification failed")
-			return nil, verifyErr
+
+	// Verify proof of possession per OID4VCI Appendix F.4. JWT proofs are
+	// verified individually against their own extracted key, since a batch
+	// request may bind each credential to a distinct holder key (that's the
+	// whole point of ExtractAllJWKs - one key per proof). DIVP/attestation
+	// proofs resolve and verify their own signing key internally (see
+	// ProofDIVP.Verify / ProofAttestation.Verify), so they don't need
+	// per-key pairing and go through the existing aggregate verifier.
+	if req.Proof != nil {
+		if req.Proof.ProofType == "jwt" {
+			pubKey, err := c.proofJWKToPublicKey(jwks[0])
+			if err != nil {
+				return nil, err
+			}
+			proofJWT := openid4vci.ProofJWTToken(req.Proof.JWT)
+			if verifyErr := proofJWT.Verify(pubKey, verifyOpts); verifyErr != nil {
+				c.log.Error(verifyErr, "proof JWT verification failed")
+				return nil, verifyErr
+			}
 		}
 	} else if req.Proofs != nil {
-		if err := req.VerifyProofWithOptions(pubKey, verifyOpts); err != nil {
-			c.log.Error(err, "proofs verification failed")
-			return nil, err
+		switch req.Proofs.ProofType() {
+		case "jwt":
+			if len(req.Proofs.JWT) != len(jwks) {
+				return nil, &openid4vci.Error{Err: openid4vci.ErrInvalidProof, ErrorDescription: "number of extracted keys does not match number of JWT proofs"}
+			}
+			for i, jwtProof := range req.Proofs.JWT {
+				pubKey, err := c.proofJWKToPublicKey(jwks[i])
+				if err != nil {
+					return nil, err
+				}
+				if verifyErr := jwtProof.Verify(pubKey, verifyOpts); verifyErr != nil {
+					c.log.Error(verifyErr, "proof JWT verification failed", "proof_index", i)
+					return nil, verifyErr
+				}
+			}
+		default:
+			// publicKey is unused by VerifyProofWithOptions for DIVP/attestation.
+			if err := req.VerifyProofWithOptions(nil, verifyOpts); err != nil {
+				c.log.Error(err, "proofs verification failed")
+				return nil, err
+			}
 		}
 	}
 
@@ -394,157 +516,454 @@ func (c *Client) VCICredential(ctx context.Context, req *openid4vci.CredentialRe
 		}
 	}
 
-	// Determine credential format from credential_configuration_id or credential_identifier
-	format, err := req.ResolveCredentialFormatWithAuthDetails(c.issuerMetadata, authContext.AuthorizationDetails)
-	if err != nil {
-		c.log.Error(err, "failed to resolve credential format")
-		return nil, err
-	}
-
 	// The authenticated identifier is used for registry; for assertion-based
 	// issuance the identifier is best-effort (all data comes from trusted IdP claims).
-	identifier, err := requireIdentifier(authContext.Identifier, model.DataSourceType(authContext.DataSource))
+	identifier, err := requireIdentifier(authContext.AuthenticSourcePersonID, model.DataSourceType(authContext.DataSource))
 	if err != nil {
 		return nil, err
 	}
 
-	// Branch based on requested credential format
+	// Credential Auxiliary Data, before anything is signed: the
+	// commitments go into the document, and the openings into the
+	// response.
+	fromWallet, err := walletAuxiliaryData(req)
+	if err != nil {
+		return nil, err
+	}
+	derivations, sourceClaims := c.sourceDerivations(scope, authContext, openingSource)
+	documentData, toWallet, err := c.applyAuxiliaryData(ctx, scope, derivations, sourceClaims, documentData, fromWallet)
+	if err != nil {
+		c.log.Error(err, "failed to apply auxiliary data", "scope", scope)
+		return nil, err
+	}
+	if len(toWallet) > 0 && req.CredentialResponseEncryption == nil {
+		return nil, &openid4vci.Error{
+			Err:              openid4vci.ErrInvalidEncryptionParameters,
+			ErrorDescription: "this credential sends an opening: request credential_response_encryption",
+		}
+	}
+
+	var credentials []openid4vci.Credential
+	var issueErr error
+
 	switch format {
 	case "mso_mdoc":
-		return c.issueMDoc(ctx, scope, documentData, jwk, identifier)
-
+		credentials, issueErr = c.issueMDoc(ctx, scope, documentData, jwks, identifier)
 	case "vc+sd-jwt", "dc+sd-jwt":
-		return c.issueSDJWT(ctx, scope, documentData, jwk, identifier)
-
+		credentials, issueErr = c.issueSDJWT(ctx, scope, documentData, jwks, identifier)
 	case "ldp_vc", "vc+ld+json":
-		// W3C VC 2.0 Data Integrity credential
-		return c.issueVC20(ctx, scope, documentData, identifier, req)
-
+		credentials, issueErr = c.issueVC20(ctx, scope, documentData, identifier, configurationID, req)
+	case "jwp":
+		credentials, issueErr = c.issueBBS(ctx, scope, documentData, identifier, req)
 	default:
 		c.log.Error(nil, "unsupported or missing credential format", "format", format)
-		return nil, errors.New("unsupported or missing credential format: " + format)
+		issueErr = errors.New("unsupported or missing credential format: " + format)
+	}
+
+	if issueErr == nil && len(credentials) == 0 {
+		issueErr = errors.New("no credentials were issued")
+	}
+
+	formatAttr := metric.WithAttributes(attribute.String("format", format))
+	if issueErr != nil {
+		c.log.Error(issueErr, "issuance failed", "format", format)
+		if c.vciMetrics != nil {
+			c.vciMetrics.CredentialsFailed.Add(ctx, 1, metric.WithAttributes(
+				attribute.String("format", format),
+				attribute.String("error_class", "issuance_error"),
+			))
+			c.vciMetrics.IssuanceLatency.Record(ctx, time.Since(start).Seconds(), formatAttr)
+		}
+		c.recordIssuanceStatus(ctx, authContext.IssuanceID, IssuanceStatusFailed, "credential issuance failed", 0)
+		return nil, issueErr
+	}
+	if c.vciMetrics != nil {
+		configID := req.CredentialConfigurationID
+		if configID == "" {
+			configID = req.CredentialIdentifier
+		}
+		c.vciMetrics.CredentialsIssued.Add(ctx, 1, metric.WithAttributes(
+			attribute.String("format", format),
+			attribute.String("credential_config_id", configID),
+		))
+		c.vciMetrics.IssuanceLatency.Record(ctx, time.Since(start).Seconds(), formatAttr)
+	}
+
+	response := c.newCredentialResponse(credentials, scope, configurationID)
+	if notificationID, err := c.newNotificationID(ctx, authContext.IssuanceID); err != nil {
+		c.log.Error(err, "failed to create notification_id")
+	} else {
+		response.NotificationID = notificationID
+	}
+	c.recordIssuanceStatus(ctx, authContext.IssuanceID, IssuanceStatusCredentialIssued, "", 0)
+	if len(toWallet) > 0 {
+		response.AddAuxiliaryData(toWallet...)
+	}
+	return response, nil
+}
+
+// newCredentialResponse assembles the Credential Response.
+//
+// It exists so that the response is built in ONE place that a test can
+// call. Assembling it inline meant the only coverage of what goes into it
+// was a test of the pieces, and deleting a field from the literal left
+// every such test green while the field vanished from the wire.
+func (c *Client) newCredentialResponse(credentials []openid4vci.Credential, scope, configurationID string) *openid4vci.CredentialResponse {
+	return &openid4vci.CredentialResponse{
+		Credentials:        credentials,
+		CredentialMetadata: c.credentialMetadataForResponse(scope, configurationID),
 	}
 }
 
-// issueSDJWT issues an SD-JWT credential
-func (c *Client) issueSDJWT(ctx context.Context, scope string, documentData []byte, jwk *apiv1_issuer.Jwk, identifier string) (*openid4vci.CredentialResponse, error) {
+// credentialMetadataForResponse returns the credential_metadata to echo on
+// the Credential Response, or nil when the deployment has not opted in or
+// the configuration carries none.
+//
+// Resolution follows w3cTypesAndContexts: the configuration named in the
+// REQUEST wins, falling back to the scope the token authorised. Taking it
+// from the scope while the credential was minted from the named
+// configuration would describe a different credential than the one in the
+// response, which is worse than describing none.
+func (c *Client) credentialMetadataForResponse(scope, configurationID string) *openid4vci.CredentialMetadata {
+	if !model.BoolVal(c.cfg.APIGW.Delivery.EmitCredentialMetadataOnResponse, false) {
+		return nil
+	}
+	if c.issuerMetadata == nil {
+		return nil
+	}
+	if configurationID != "" {
+		if config, ok := c.issuerMetadata.CredentialConfigurationsSupported[configurationID]; ok {
+			return config.CredentialMetadata
+		}
+	}
+	if config, ok := c.issuerMetadata.CredentialConfigurationsSupported[scope]; ok {
+		return config.CredentialMetadata
+	}
+	return nil
+}
+
+// issueSDJWT issues SD-JWT credentials, one per JWK.
+func (c *Client) issueSDJWT(ctx context.Context, scope string, documentData []byte, jwks []*apiv1_issuer.Jwk, identifier string) ([]openid4vci.Credential, error) {
 	credMeta := c.cfg.GetCredentialMetadata(scope)
 	if credMeta == nil {
 		return nil, fmt.Errorf("unsupported scope: %s", scope)
 	}
 
-	issuerReply, err := c.issuerClient.MakeSDJWT(ctx, &apiv1_issuer.MakeSDJWTRequest{
-		Scope:        scope,
-		DocumentData: documentData,
-		Jwk:          jwk,
-		Integrity:    credMeta.GetIntegrity(),
-		Vctm:         credMeta.GetVCTMRaw(),
-	})
-	if err != nil {
-		c.log.Error(err, "failed to call MakeSDJWT")
-		return nil, err
+	replies := make([]*apiv1_issuer.MakeSDJWTReply, 0, len(jwks))
+
+	for _, jwk := range jwks {
+		reply, err := c.issuerClient.MakeSDJWT(ctx, &apiv1_issuer.MakeSDJWTRequest{
+			Scope:        scope,
+			DocumentData: documentData,
+			Jwk:          jwk,
+			Integrity:    credMeta.GetIntegrity(),
+			Vctm:         credMeta.GetVCTMRaw(),
+		})
+		if err != nil {
+			c.log.Error(err, "failed to call MakeSDJWT")
+			return nil, err
+		}
+
+		if reply == nil {
+			return nil, errors.New("MakeSDJWT reply is nil")
+		}
+
+		replies = append(replies, reply)
 	}
 
-	if issuerReply == nil {
-		return nil, errors.New("MakeSDJWT reply is nil")
+	credentials := make([]openid4vci.Credential, len(replies))
+	for i, reply := range replies {
+		switch len(reply.Credentials) {
+		case 0:
+			return nil, helpers.ErrNoDocumentFound
+		case 1:
+			credentials[i] = openid4vci.Credential{Credential: reply.Credentials[0].Credential}
+		default:
+			return nil, errors.New("multiple credentials returned from issuer, not supported")
+		}
 	}
 
 	// Save credential subject info to registry for status management
-	if identifier != "" {
-		_, err = c.registryClient.SaveCredentialSubject(ctx, &apiv1_registry.SaveCredentialSubjectRequest{
-			Identifier: identifier,
-			Section:    issuerReply.TokenStatusListSection,
-			Index:      issuerReply.TokenStatusListIndex,
-		})
-		if err != nil {
-			c.log.Error(err, "failed to save credential subject to registry")
-			return nil, fmt.Errorf("failed to save credential subject: %w", err)
-		}
+	entries := make([]statusEntry, len(replies))
+	for i, r := range replies {
+		entries[i] = statusEntry{Section: r.TokenStatusListSection, Index: r.TokenStatusListIndex}
 	}
-
-	reply := &openid4vci.CredentialResponse{}
-	switch len(issuerReply.Credentials) {
-	case 0:
-		return nil, helpers.ErrNoDocumentFound
-	case 1:
-		reply.Credentials = []openid4vci.Credential{
-			{
-				Credential: issuerReply.Credentials[0].Credential,
-			},
-		}
-		return reply, nil
-	default:
-		return nil, errors.New("multiple credentials returned from issuer, not supported")
-	}
-}
-
-// issueMDoc issues an mDL/mDoc credential (ISO 18013-5)
-func (c *Client) issueMDoc(ctx context.Context, scope string, documentData []byte, jwk *apiv1_issuer.Jwk, identifier string) (*openid4vci.CredentialResponse, error) {
-	// Convert JWK to COSE key bytes for mDoc
-	deviceKeyBytes, err := convertJWKToCOSEKey(jwk)
-	if err != nil {
-		c.log.Error(err, "failed to convert JWK to COSE key")
+	if err := c.saveCredentialSubjects(ctx, identifier, entries); err != nil {
 		return nil, err
 	}
 
-	issuerReply, err := c.issuerClient.MakeMDoc(ctx, &apiv1_issuer.MakeMDocRequest{
-		Scope:           scope,
-		DocType:         mdoc.DocType, // org.iso.18013.5.1.mDL
-		DocumentData:    documentData,
-		DevicePublicKey: deviceKeyBytes,
-		DeviceKeyFormat: "cose",
-	})
-	if err != nil {
-		c.log.Error(err, "failed to call MakeMDoc")
+	return credentials, nil
+}
+
+// issueMDoc issues mDL/mDoc credentials (ISO 18013-5), one per JWK. The MDDL
+// schema (doctype, namespaces, claim shape) is passed inline from the
+// scope's credential metadata, so the issuer never needs a doctype-specific
+// Go struct - adding a new mdoc document type requires only a new MDDL
+// schema, never a Go change (mirrors issueSDJWT's VCTM-driven approach).
+func (c *Client) issueMDoc(ctx context.Context, scope string, documentData []byte, jwks []*apiv1_issuer.Jwk, identifier string) ([]openid4vci.Credential, error) {
+	credentialMetadata := c.cfg.GetCredentialMetadata(scope)
+	if credentialMetadata == nil {
+		return nil, fmt.Errorf("unsupported scope: %s", scope)
+	}
+
+	replies := make([]*apiv1_issuer.MakeMDocReply, 0, len(jwks))
+
+	for _, jwk := range jwks {
+		deviceKeyBytes, err := convertJWKToCOSEKey(jwk)
+		if err != nil {
+			c.log.Error(err, "failed to convert JWK to COSE key")
+			return nil, err
+		}
+
+		reply, err := c.issuerClient.MakeMDoc(ctx, &apiv1_issuer.MakeMDocRequest{
+			Scope:           scope,
+			DocumentData:    documentData,
+			DevicePublicKey: deviceKeyBytes,
+			DeviceKeyFormat: "cose",
+			Mddl:            credentialMetadata.GetMDDLRaw(),
+		})
+		if err != nil {
+			c.log.Error(err, "failed to call MakeMDoc")
+			return nil, err
+		}
+
+		if reply == nil {
+			return nil, errors.New("MakeMDoc reply is nil")
+		}
+
+		replies = append(replies, reply)
+	}
+
+	credentials := make([]openid4vci.Credential, len(replies))
+	for i, reply := range replies {
+		// For mDoc, the credential is CBOR bytes - encode as base64url (no
+		// padding), matching wallet-common's fromBase64Url decoding
+		// convention for mso_mdoc credential responses. Standard base64
+		// (with "+"/"/" and "=" padding) is not URL-safe and isn't what
+		// wallet clients expect here.
+		credentials[i] = openid4vci.Credential{Credential: base64.RawURLEncoding.EncodeToString(reply.Mdoc)}
+	}
+
+	entries := make([]statusEntry, len(replies))
+	for i, r := range replies {
+		entries[i] = statusEntry{Section: r.StatusListSection, Index: r.StatusListIndex}
+	}
+	if err := c.saveCredentialSubjects(ctx, identifier, entries); err != nil {
 		return nil, err
 	}
 
-	if issuerReply == nil {
-		return nil, errors.New("MakeMDoc reply is nil")
+	return credentials, nil
+}
+
+// issueVC20 issues W3C VC 2.0 Data Integrity credentials, one per JWT proof.
+// Caller must ensure only JWT proof types are present (singular Proof or Proofs.JWT).
+// selectScope decides which credential scope a request is for, and reports
+// the configuration it named.
+//
+// Two things answer that question and they can disagree. matchScope takes
+// the FIRST authorised scope that has credential metadata; the request may
+// separately NAME a configuration, either as credential_configuration_id or
+// through a credential_identifier that the token response's
+// authorization_details map to one. CredentialConfigurationsSupported is
+// keyed by scope, so a named configuration IS a scope.
+//
+// With scopes A and B both authorised and a request selecting B, matchScope
+// answers A. Everything downstream then uses A - the document that gets
+// loaded, the Scope sent to the issuer - while the W3C types and contexts
+// were read from B, producing a credential carrying B's types over A's
+// claims and labelled A. That is the "these three fields only work as a
+// set" failure this change exists to prevent, assembled out of two scopes
+// instead of one.
+//
+// So the named configuration wins, and must be AUTHORISED to: the token
+// says which scopes the wallet may have, and an identifier resolving
+// outside that set is an authorisation failure, not a preference.
+//
+// An empty configuration id is a real answer rather than a failure - a
+// format-based authorization_details entry (OID4VCI 5.1.1) names a format
+// and no configuration - and matchScope's answer stands.
+func (c *Client) selectScope(req *openid4vci.CredentialRequest, authContext *cache.AuthorizationContext) (scope, configurationID, format string, err error) {
+	scope, _, err = c.matchScope(authContext.Scopes)
+	if err != nil {
+		c.log.Error(err, "no matching scope in auth context")
+		return "", "", "", err
 	}
 
-	// Save credential subject info to registry for status management
-	if identifier != "" && issuerReply.StatusListSection > 0 {
-		_, err = c.registryClient.SaveCredentialSubject(ctx, &apiv1_registry.SaveCredentialSubjectRequest{
-			Identifier: identifier,
-			Section:    issuerReply.StatusListSection,
-			Index:      issuerReply.StatusListIndex,
-		})
-		if err != nil {
-			c.log.Error(err, "failed to save credential subject to registry")
-			return nil, fmt.Errorf("failed to save credential subject: %w", err)
+	format, err = req.ResolveCredentialFormatWithAuthDetails(c.issuerMetadata, authContext.AuthorizationDetails)
+	if err != nil {
+		c.log.Error(err, "failed to resolve credential format")
+		return "", "", "", err
+	}
+
+	configurationID, err = req.ResolveCredentialConfigurationID(c.issuerMetadata, authContext.AuthorizationDetails)
+	if err != nil {
+		c.log.Error(err, "failed to resolve credential configuration")
+		return "", "", "", err
+	}
+
+	if configurationID == "" {
+		// Format-based authorization_details (OID4VCI 5.1.1): the entry
+		// names a FORMAT and no configuration, so there is no scope name to
+		// take. matchScope's answer is the first authorised scope with
+		// metadata, chosen without reference to the format - and the
+		// dispatch below routes on the format. With scopes A (sd-jwt) and
+		// B (ldp_vc) authorised and a request for ldp_vc, that issued A's
+		// document and A's configuration through the W3C path.
+		//
+		// So the scope has to be one whose configured format matches.
+		// Exactly one, or this is a request that does not identify a
+		// credential: zero means nothing authorised can answer it, and
+		// several means the format alone cannot say which - and guessing
+		// is how the mismatch above happened.
+		matching := make([]string, 0, len(authContext.Scopes))
+		for _, authorized := range authContext.Scopes {
+			cm := c.cfg.GetCredentialMetadata(authorized)
+			if cm != nil && sameCredentialFormat(cm.Format, format) {
+				matching = append(matching, authorized)
+			}
+		}
+		switch len(matching) {
+		case 1:
+			return matching[0], "", format, nil
+		case 0:
+			c.log.Error(nil, "no authorized scope is configured for the requested format",
+				"format", format, "authorized_scopes", authContext.Scopes)
+			return "", "", "", &openid4vci.Error{
+				Err:              openid4vci.ErrInvalidCredentialRequest,
+				ErrorDescription: fmt.Sprintf("no authorized scope is configured for format %q", format),
+			}
+		default:
+			c.log.Error(nil, "the requested format matches several authorized scopes, so it does not identify a credential",
+				"format", format, "matching_scopes", matching)
+			return "", "", "", &openid4vci.Error{
+				Err:              openid4vci.ErrInvalidCredentialRequest,
+				ErrorDescription: fmt.Sprintf("format %q matches several authorized scopes (%s); use credential_configuration_id or credential_identifier to say which", format, strings.Join(matching, ", ")),
+			}
 		}
 	}
 
-	// For mDoc, the credential is CBOR bytes - encode as base64 for JSON response
-	mdocBase64 := base64.StdEncoding.EncodeToString(issuerReply.Mdoc)
-
-	reply := &openid4vci.CredentialResponse{
-		Credentials: []openid4vci.Credential{
-			{
-				Credential: mdocBase64,
-			},
-		},
+	if configurationID == scope {
+		return scope, configurationID, format, nil
 	}
 
-	return reply, nil
+	if !slices.Contains(authContext.Scopes, configurationID) {
+		c.log.Error(nil, "credential request selected a configuration outside the authorized scopes",
+			"configuration_id", configurationID, "authorized_scopes", authContext.Scopes)
+		return "", "", "", &openid4vci.Error{
+			Err:              openid4vci.ErrInvalidCredentialRequest,
+			ErrorDescription: fmt.Sprintf("credential configuration %q is not among the authorized scopes", configurationID),
+		}
+	}
+	if c.cfg.GetCredentialMetadata(configurationID) == nil {
+		c.log.Error(nil, "credential request selected a configuration with no credential metadata",
+			"configuration_id", configurationID)
+		return "", "", "", &openid4vci.Error{
+			Err:              openid4vci.ErrInvalidCredentialRequest,
+			ErrorDescription: fmt.Sprintf("credential configuration %q has no credential metadata", configurationID),
+		}
+	}
+
+	c.log.Debug("credential request selected a configuration other than the first authorized scope",
+		"configuration_id", configurationID, "first_authorized_scope", scope)
+	return configurationID, configurationID, format, nil
 }
 
-// issueVC20 issues a W3C VC 2.0 Data Integrity credential
-func (c *Client) issueVC20(ctx context.Context, scope string, documentData []byte, identifier string, req *openid4vci.CredentialRequest) (*openid4vci.CredentialResponse, error) {
+// requireAdvertisedProofType accepts a key proof of a type the credential
+// configuration lists in proof_types_supported (OpenID4VCI 1.0, Section
+// 12.2.4).
+func (c *Client) requireAdvertisedProofType(scope, proofType string) error {
+	advertised := c.issuerMetadata.CredentialConfigurationsSupported[scope].ProofTypesSupported
+	if _, ok := advertised[proofType]; ok {
+		return nil
+	}
+	return &openid4vci.Error{
+		Err:              openid4vci.ErrInvalidProof,
+		ErrorDescription: fmt.Sprintf("credential configuration %q takes key proofs of type %s", scope, strings.Join(slices.Sorted(maps.Keys(advertised)), ", ")),
+	}
+}
+
+// sameCredentialFormat reports whether two format identifiers name the same
+// credential format.
+//
+// Grouped exactly as VCICredential's dispatch groups them, because that is
+// what the comparison is FOR: a scope is a usable answer to a requested
+// format when both land in the same branch of that switch. Comparing the
+// strings directly would reject a "dc+sd-jwt" scope for a "vc+sd-jwt"
+// request, which are the same thing.
+func sameCredentialFormat(a, b string) bool {
+	family := func(format string) string {
+		switch format {
+		case "vc+sd-jwt", "dc+sd-jwt":
+			return "sd-jwt"
+		case "ldp_vc", "vc+ld+json":
+			return "w3c"
+		default:
+			return format
+		}
+	}
+	return a != "" && b != "" && family(a) == family(b)
+}
+
+// w3cTypesAndContexts returns the types a W3C credential is minted with, the
+// JSON-LD contexts that define them, and the cryptosuite - all read from ONE
+// scope.
+//
+// CredentialConfigurationsSupported is keyed by scope, and the configuration
+// id comes from the REQUEST while the scope comes from the token. Reading
+// types from the named configuration and contexts from the authorised scope
+// paired two different scopes: a caller authorised for A naming configuration
+// B got B's types with A's contexts - terms those contexts do not define,
+// which expand to relative IRIs and match no query a verifier builds from B's
+// credential_type_values. That is the "these three fields only work as a set"
+// failure this change exists to prevent, reached through the request rather
+// than through the configuration file.
+//
+// Resolving both from the named configuration also answers the multi-scope
+// case, where matchScope picks the first authorised scope and the caller asked
+// for another.
+//
+// The types fall back to the scope's configured credential_types rather than
+// to the bare base type: a request naming no configuration took the hardcoded
+// default, so the credential was minted as plain VerifiableCredential while a
+// verifier constrained the request by the configured types, and nothing
+// matched. W3CTypes itself defaults to the base type, so an unconfigured scope
+// behaves as before.
+func (c *Client) w3cTypesAndContexts(scope, configurationID string) (types []string, contexts []string, cryptosuite string) {
+	resolved := scope
+	if configurationID != "" && c.issuerMetadata != nil {
+		if config, ok := c.issuerMetadata.CredentialConfigurationsSupported[configurationID]; ok {
+			resolved = configurationID
+			cryptosuite = config.Cryptosuite
+			if config.CredentialDefinition != nil {
+				types = config.CredentialDefinition.Type
+			}
+		}
+	}
+
+	metadata := c.cfg.GetCredentialMetadata(resolved)
+	if len(types) == 0 {
+		types = metadata.W3CTypes()
+	}
+	return types, metadata.GetCredentialContexts(), cryptosuite
+}
+
+func (c *Client) issueVC20(ctx context.Context, scope string, documentData []byte, identifier, configurationID string, req *openid4vci.CredentialRequest) ([]openid4vci.Credential, error) {
+	hasNoJWTProof := req.Proof != nil && req.Proof.ProofType != "jwt"
+	hasNoJWTProofs := req.Proofs != nil && len(req.Proofs.JWT) == 0
+	if hasNoJWTProof || hasNoJWTProofs {
+		return nil, errors.New("vc+ld+json format requires JWT proof type")
+	}
+
 	// Extract cryptosuite from credential configuration
 	var cryptosuite string
 	var mandatoryPointers []string
 	var credentialTypes []string
 
-	if req.CredentialConfigurationID != "" && c.issuerMetadata != nil {
-		if config, ok := c.issuerMetadata.CredentialConfigurationsSupported[req.CredentialConfigurationID]; ok {
-			cryptosuite = config.Cryptosuite
-			if config.CredentialDefinition != nil {
-				credentialTypes = config.CredentialDefinition.Type
-			}
-			// Mandatory pointers could be specified in config in future
-		}
+	// The RESOLVED configuration, not req.CredentialConfigurationID: the
+	// latter is empty whenever the wallet used credential_identifier.
+	credentialTypes, additionalContexts, configuredSuite := c.w3cTypesAndContexts(scope, configurationID)
+	if configuredSuite != "" {
+		cryptosuite = configuredSuite
 	}
 
 	// Default cryptosuite if not specified
@@ -552,57 +971,85 @@ func (c *Client) issueVC20(ctx context.Context, scope string, documentData []byt
 		cryptosuite = "ecdsa-rdfc-2019"
 	}
 
-	// Default credential types
-	if len(credentialTypes) == 0 {
-		credentialTypes = []string{"VerifiableCredential"}
-	}
-
-	// Extract subject DID from proof if available
-	var subjectDID string
+	var subjectDIDs []string
 	if req.Proof != nil {
-		subjectDID = req.Proof.ExtractSubjectDID()
-	}
-
-	issuerReply, err := c.issuerClient.MakeVC20(ctx, &apiv1_issuer.MakeVC20Request{
-		Scope:             scope,
-		DocumentData:      documentData,
-		CredentialTypes:   credentialTypes,
-		SubjectDid:        subjectDID,
-		Cryptosuite:       cryptosuite,
-		MandatoryPointers: mandatoryPointers,
-	})
-	if err != nil {
-		c.log.Error(err, "failed to call MakeVC20")
-		return nil, err
-	}
-
-	if issuerReply == nil {
-		return nil, errors.New("MakeVC20 reply is nil")
-	}
-
-	// Save credential subject info to registry for status management
-	if identifier != "" && issuerReply.StatusListSection > 0 {
-		_, err = c.registryClient.SaveCredentialSubject(ctx, &apiv1_registry.SaveCredentialSubjectRequest{
-			Identifier: identifier,
-			Section:    issuerReply.StatusListSection,
-			Index:      issuerReply.StatusListIndex,
-		})
-		if err != nil {
-			c.log.Error(err, "failed to save credential subject to registry")
-			return nil, fmt.Errorf("failed to save credential subject: %w", err)
+		subjectDIDs = []string{req.Proof.ExtractSubjectDID()}
+	} else if req.Proofs != nil {
+		for _, jwt := range req.Proofs.JWT {
+			subjectDIDs = append(subjectDIDs, jwt.ExtractSubjectDID())
 		}
 	}
 
-	reply := &openid4vci.CredentialResponse{
-		Credentials: []openid4vci.Credential{
-			{
-				// VC20 Data Integrity credentials are JSON-LD, return as-is
-				Credential: string(issuerReply.Credential),
-			},
-		},
+	replies := make([]*apiv1_issuer.MakeVC20Reply, 0, len(subjectDIDs))
+	for _, did := range subjectDIDs {
+		reply, err := c.issuerClient.MakeVC20(ctx, &apiv1_issuer.MakeVC20Request{
+			Scope:             scope,
+			DocumentData:      documentData,
+			CredentialTypes:   credentialTypes,
+			SubjectDid:        did,
+			Cryptosuite:       cryptosuite,
+			MandatoryPointers: mandatoryPointers,
+			// Without the context that defines them, the configured types
+			// expand to relative IRIs and no verifier can match the query
+			// built from credential_type_values. Both come from
+			// w3cTypesAndContexts, so they always describe one credential.
+			AdditionalContexts: additionalContexts,
+		})
+		if err != nil {
+			c.log.Error(err, "failed to call MakeVC20")
+			return nil, err
+		}
+		if reply == nil {
+			return nil, errors.New("MakeVC20 reply is nil")
+		}
+		replies = append(replies, reply)
 	}
 
-	return reply, nil
+	credentials := make([]openid4vci.Credential, len(replies))
+	for i, reply := range replies {
+		// VC20 Data Integrity credentials are JSON-LD, return as-is
+		credentials[i] = openid4vci.Credential{Credential: string(reply.Credential)}
+	}
+
+	// Save credential subject info to registry for status management
+	entries := make([]statusEntry, len(replies))
+	for i, r := range replies {
+		entries[i] = statusEntry{Section: r.StatusListSection, Index: r.StatusListIndex}
+	}
+	if err := c.saveCredentialSubjects(ctx, identifier, entries); err != nil {
+		return nil, err
+	}
+
+	return credentials, nil
+}
+
+type statusEntry struct {
+	Section int64
+	Index   int64
+}
+
+// saveCredentialSubjects saves credential subject info linked to Token Status
+// List entries, once per credential issued in a (possibly batched) request.
+func (c *Client) saveCredentialSubjects(ctx context.Context, identifier string, entries []statusEntry) error {
+	if identifier == "" {
+		return nil
+	}
+
+	for _, e := range entries {
+		if e.Section <= 0 {
+			continue
+		}
+		_, err := c.registryClient.SaveCredentialSubject(ctx, &apiv1_registry.SaveCredentialSubjectRequest{
+			Identifier: identifier,
+			Section:    e.Section,
+			Index:      e.Index,
+		})
+		if err != nil {
+			c.log.Error(err, "failed to save credential subject to registry")
+			return fmt.Errorf("failed to save credential subject: %w", err)
+		}
+	}
+	return nil
 }
 
 // convertJWKToCOSEKey converts a JWK to CBOR-encoded COSE_Key bytes
@@ -633,8 +1080,37 @@ func convertJWKToCOSEKey(jwk *apiv1_issuer.Jwk) ([]byte, error) {
 
 // VCIDeferredCredential implements OpenID4VCI deferred credential endpoint
 // https://openid.net/specs/openid-4-verifiable-credential-issuance-1_0.html#name-deferred-credential-endpoin
+//
+// Carries the same two media types as VCICredential, for the same reason.
+// §9.1 is explicit that the encryption parameters used are the ones in THIS
+// request, regardless of what the initial Credential Request sent, so a
+// client has to be able to see them here.
+//
+// The annotations describe what this endpoint does, which today is answer
+// 501: the body below is a stub, and the HTTP handler turns its nil reply
+// into a refusal rather than a 200 with nothing in it. Documenting the
+// Credential Response it will eventually return would advertise a success a
+// client cannot reach, which is the failure this whole PR is about - the
+// published contract and the endpoint saying different things. The success
+// response goes in when deferred issuance does.
+//
+//	@Summary		VCIDeferredCredential
+//	@ID				create-deferred-credential
+//	@Description	Deferred credential endpoint, per OpenID4VCI 1.0 section 9. NOT IMPLEMENTED: this Credential Issuer parses and validates the request - including an OpenID4VCI 1.0 section 8.3 encrypted one sent as a JWE (application/jwt), and the credential_response_encryption parameters in it - and then answers 501. No Credential Response is returned by this endpoint today.
+//	@Tags			vc-platform
+//	@Accept			json,application/jwt
+//	@Produce		json
+//	@Failure		400	{object}	helpers.ErrorResponse					"Bad Request - the request, or its encryption parameters, could not be accepted"
+//	@Failure		501	{object}	helpers.ErrorResponse					"Not Implemented - deferred credential issuance is not available from this Credential Issuer"
+//	@Param			req	body		openid4vci.DeferredCredentialRequest	true	" "
+//	@Router			/deferred_credential [post]
 func (c *Client) VCIDeferredCredential(ctx context.Context, req *openid4vci.DeferredCredentialRequest) (*openid4vci.CredentialResponse, error) {
 	c.log.Debug("deferred credential", "req", req)
+	if c.vciMetrics != nil {
+		c.vciMetrics.DeferredCredentials.Add(ctx, 1, metric.WithAttributes(
+			attribute.String("status", "pending"),
+		))
+	}
 	// run the same code as VCICredential
 	return nil, nil
 }
@@ -657,7 +1133,38 @@ func (c *Client) VCICredentialOfferURI(ctx context.Context, req *openid4vci.Cred
 // VCINotification implements OpenID4VCI notification endpoint
 // https://openid.net/specs/openid-4-verifiable-credential-issuance-1_0.html#name-notification-endpoint
 func (c *Client) VCINotification(ctx context.Context, req *openid4vci.NotificationRequest) error {
-	c.log.Debug("notification", "req", req)
+	c.log.Debug("notification", "notification_id_len", len(req.NotificationID), "event", req.Event)
+	if c.vciMetrics != nil {
+		event := req.Event
+		if event == "" {
+			event = "unknown"
+		}
+		c.vciMetrics.Notifications.Add(ctx, 1, metric.WithAttributes(
+			attribute.String("event", event),
+		))
+	}
+
+	if c.cacheService == nil || c.cacheService.NotificationBinding == nil {
+		return nil
+	}
+	issuanceID, err := c.cacheService.NotificationBinding.GetErr(ctx, req.NotificationID)
+	switch {
+	case errors.Is(err, pkgcache.ErrNoDocuments):
+		return &openid4vci.Error{Err: openid4vci.InvalidNotificationID}
+	case err != nil:
+		// Not a 2xx, so the wallet can retry.
+		c.log.Error(err, "failed to read notification binding")
+		return err
+	}
+
+	status := IssuanceStatusRejected
+	if req.Event == "credential_accepted" {
+		status = IssuanceStatusAccepted
+	}
+	if err := c.updateIssuanceStatus(ctx, issuanceID, status, req.EventDescription, 0); err != nil {
+		c.log.Error(err, "failed to record notification")
+		return err
+	}
 	return nil
 }
 
@@ -683,6 +1190,52 @@ func (c *Client) VCIMetadata(ctx context.Context) (*openid4vci.CredentialIssuerM
 	}
 
 	return &metadata, nil
+}
+
+// GetIACAsResponse is the HTTP response for the /iacas endpoint.
+type GetIACAsResponse struct {
+	Iacas []IACACertificate `json:"iacas"`
+}
+
+// IACACertificate is a single IACA certificate in the response.
+type IACACertificate struct {
+	Certificate string `json:"certificate"` // Base64 DER-encoded X.509 certificate
+}
+
+// GetIACAs returns the IACA certificates from the mDOC issuer via gRPC.
+func (c *Client) GetIACAs(ctx context.Context) (*GetIACAsResponse, error) {
+	reply, err := c.issuerClient.GetIACAs(ctx, &apiv1_issuer.Empty{})
+	if err != nil {
+		return nil, fmt.Errorf("failed to get IACAs from issuer: %w", err)
+	}
+
+	resp := &GetIACAsResponse{
+		Iacas: make([]IACACertificate, 0, len(reply.Certificates)),
+	}
+	for _, certDER := range reply.Certificates {
+		resp.Iacas = append(resp.Iacas, IACACertificate{
+			Certificate: base64.StdEncoding.EncodeToString(certDER),
+		})
+	}
+
+	return resp, nil
+}
+
+// proofJWKToPublicKey converts a proof's extracted JWK to a crypto.PublicKey,
+// returning an OID4VCI-typed invalid_proof error (with a more specific
+// description for kid-only references) on failure.
+func (c *Client) proofJWKToPublicKey(jwk *apiv1_issuer.Jwk) (any, error) {
+	pubKey, err := jwkProtoToPublicKey(jwk)
+	if err != nil {
+		desc := "invalid key in proof"
+		// Detect kid-only references that lack embedded key material
+		if jwk.X == "" && jwk.Y == "" && jwk.N == "" && jwk.E == "" && jwk.Kid != "" {
+			desc = "proof contains only a key reference (kid) without embedded key material; key resolution is not supported"
+		}
+		c.log.Error(err, "failed to convert proof JWK to public key")
+		return nil, &openid4vci.Error{Err: openid4vci.ErrInvalidProof, ErrorDescription: desc}
+	}
+	return pubKey, nil
 }
 
 // jwkProtoToPublicKey converts a protobuf Jwk to a crypto.PublicKey for proof verification.
@@ -739,4 +1292,113 @@ func docLookupSessionID(authContext *cache.AuthorizationContext) string {
 		return authContext.SourceSessionID
 	}
 	return authContext.SessionID
+}
+
+// issueBBS issues a single blind BBS credential in JWP Compact
+// Serialization.
+//
+// This is the one format where the wallet has already spoken. It committed
+// to messages the issuer will never see and to the public key of whatever
+// device key the credential is being bound to, and the issuer signs that
+// commitment - so a request without one cannot be completed, and no issuer
+// can add BBS to a credential after the fact.
+//
+// One credential, never a batch. The other formats issue one per holder key
+// so the wallet gets unlinkable copies; BBS needs none, because each
+// presentation re-randomises. A second copy would need a second commitment,
+// which is a second request.
+func (c *Client) issueBBS(ctx context.Context, scope string, documentData []byte, identifier string, req *openid4vci.CredentialRequest) ([]openid4vci.Credential, error) {
+	credentialMetadata := c.cfg.GetCredentialMetadata(scope)
+	if credentialMetadata == nil {
+		return nil, fmt.Errorf("unsupported scope: %s", scope)
+	}
+
+	if req.BBSCommitment == "" {
+		return nil, &openid4vci.Error{
+			Err:              openid4vci.ErrInvalidCredentialRequest,
+			ErrorDescription: "the jwp format requires bbs_commitment: this credential is signed over a commitment the wallet produces",
+		}
+	}
+	commitment, err := bbs.DecodeCommitment(req.BBSCommitment)
+	if err != nil {
+		// Validate() already decoded this once, so reaching here means the
+		// request changed underneath us rather than that a client sent
+		// something malformed. Answering invalid_credential_request would
+		// tell a wallet to fix a request that is not wrong, and hand it the
+		// decoder's internal wording to act on; this is our invariant that
+		// broke, so it is logged here and reported as server_error.
+		c.log.Error(err, "bbs_commitment decoded during Validate but not here", "scope", scope)
+		return nil, &openid4vci.Error{
+			Err:              openid4vci.ErrServerError,
+			ErrorDescription: "the credential request could not be processed",
+		}
+	}
+
+	vctm := credentialMetadata.GetVCTM()
+	if vctm == nil || vctm.VCT == "" {
+		return nil, fmt.Errorf("scope %s has no vct: a bbs credential's type is signed into its header and cannot be omitted", scope)
+	}
+
+	// Note this is NOT derived from the request's proofs. Those are ECDSA
+	// proof-of-possession keys carrying c_nonce freshness, and a BBS
+	// issuance sends them whether or not the credential is key-bound. The
+	// key binding keys are BLS Schnorr keys sealed inside the commitment,
+	// which is why the wallet has to say. The native signer checks the
+	// assertion against the commitment before signing, so a wrong answer
+	// fails the issuance rather than producing an unbound credential that
+	// claims to be bound.
+	suite, err := bbs.ParseSuite(req.BBSSuite)
+	if err != nil {
+		// Same invariant break as the commitment above, handled the same
+		// way: Validate() already resolved this suite name, so reaching
+		// here means the request changed underneath us. Reporting
+		// invalid_credential_request would tell a wallet to fix a request
+		// that is not wrong, and hand it ParseSuite's internal wording -
+		// written for Go callers - to act on.
+		c.log.Error(err, "bbs_suite resolved during Validate but not here", "scope", scope)
+		return nil, &openid4vci.Error{
+			Err:              openid4vci.ErrServerError,
+			ErrorDescription: "the credential request could not be processed",
+		}
+	}
+
+	reply, err := c.issuerClient.MakeJWP(ctx, &apiv1_issuer.MakeJWPRequest{
+		Scope:          scope,
+		DocumentData:   documentData,
+		Commitment:     commitment,
+		HolderPointers: req.BBSCommittedClaims,
+		Vct:            vctm.VCT,
+		KeyBinding:     req.BBSKeyBinding,
+		Suite:          uint32(suite),
+	})
+	if err != nil {
+		c.log.Error(err, "failed to call MakeJWP")
+		return nil, err
+	}
+	// Exactly one, not at least one. A BBS credential needs no unlinkable
+	// copies - each presentation re-randomises the proof afresh - so a
+	// second credential would need a second commitment and a second
+	// blinding factor from the wallet, which is a different request. Taking
+	// the first of several would hand the wallet a credential whose
+	// blinding factor it may not hold, and do it silently.
+	if reply == nil || len(reply.Credentials) != 1 {
+		count := 0
+		if reply != nil {
+			count = len(reply.Credentials)
+		}
+		return nil, fmt.Errorf("MakeJWP returned %d credentials, want exactly 1", count)
+	}
+
+	if err := c.saveCredentialSubjects(ctx, identifier, []statusEntry{{
+		Section: reply.TokenStatusListSection,
+		Index:   reply.TokenStatusListIndex,
+	}}); err != nil {
+		return nil, err
+	}
+
+	// The JWP travels as-is. Unlike mso_mdoc there is nothing to base64url
+	// here: Compact Serialization is already a printable dot-separated
+	// string, and wrapping it again would leave the wallet decoding a layer
+	// the format does not have.
+	return []openid4vci.Credential{{Credential: reply.Credentials[0].Credential}}, nil
 }

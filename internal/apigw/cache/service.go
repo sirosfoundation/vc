@@ -24,6 +24,11 @@ type (
 	Token                = pkgcache.Token
 )
 
+// Re-export selected constants from pkg/cache.
+const (
+	MaxTXCodeAttempts = pkgcache.MaxTXCodeAttempts
+)
+
 // NewTestMemoryStore returns an in-memory AuthContextStore for use in tests only.
 var NewTestMemoryStore = pkgcache.NewMemoryStore
 
@@ -48,6 +53,12 @@ type Service struct {
 	// Key is the nonce value; value is true. TTL matches c_nonce_expires_in.
 	VCINonce Cache[bool]
 
+	// IssuanceStatus holds the customer-visible state of an issuance, keyed by issuance_id.
+	IssuanceStatus Cache[*IssuanceStatusRecord]
+
+	// NotificationBinding maps a notification_id to the issuance_id it belongs to.
+	NotificationBinding Cache[string]
+
 	// JWKS caches the raw JWKS JSON fetched from an identity provider's JWKS URL.
 	// The key is the JWKS URL; the value is the raw JSON response ([]byte).
 	JWKS Cache[[]byte]
@@ -67,11 +78,45 @@ type Service struct {
 	// TTL is 1 hour; a background ticker refreshes every 55 minutes.
 	SignedMetadata Cache[string]
 
+	// RateLimit provides atomic per-IP request counting for rate limiting.
+	// Shared across HA instances via MongoDB when HA is enabled.
+	RateLimit pkgcache.RateLimitCounter
+
 	// SessionAuthKey is the HMAC key for session cookies, shared across HA instances.
 	SessionAuthKey string
 	// SessionEncKey is the AES encryption key for session cookies, shared across HA instances.
 	SessionEncKey string
+
+	// OIDCRPRenewalLock serialises dynamic-client re-registration across HA
+	// replicas so a burst of them renewing the same expiring secret registers
+	// one new client at the OP instead of one per replica.
+	OIDCRPRenewalLock pkgcache.Locker
 }
+
+// AuthContextTTL is how long an authorization context - and the ephemeral
+// key that belongs to it - survives.
+//
+// It is the ceiling on an Interactive Authorization exchange: that
+// exchange is nothing but an authorization context with a handle on it, so
+// it cannot be configured to outlive this. See
+// model.MaxAuthSessionTTLSeconds, which must not exceed it.
+//
+// And it has to cover more than the exchange. Whatever started a flow -
+// a request_uri or an auth_session - hands over to an authorization code
+// when it is consumed, and the code's window runs from THAT moment, so the
+// document has to survive the longest possible first leg plus the code's
+// lifetime afterwards. MongoDB's TTL index is anchored to created_at and
+// is not moved by extending expires_at, so a document that outlived this
+// would be deleted with a code still advertised against it.
+// TestAuthorizationCodeTTLFitsTheAuthContextLifetime holds the sums to it.
+const AuthContextTTL = 15 * time.Minute
+
+// DocumentTTL is how long a cached credential document survives. A pre-authorized
+// offer writes it together with its context, so no issuance outlives it.
+const DocumentTTL = 5 * time.Minute
+
+// IssuanceStatusTTL is how long a customer service can poll an issuance after it was created.
+const IssuanceStatusTTL = 24 * time.Hour
 
 // New creates the apigw cache service and initialises all caches.
 func New(ctx context.Context, cfg *model.Cfg, dbService *db.Service, tracer *trace.Tracer, log *logger.Log) (*Service, error) {
@@ -83,11 +128,11 @@ func New(ctx context.Context, cfg *model.Cfg, dbService *db.Service, tracer *tra
 	cs := pkgcache.New(s.cfg.Common.HA.Enable, s.cfg.Common.HA.CacheDatabaseName, dbService.MongoClient, s.log)
 	var err error
 
-	if s.AuthContext, err = cs.NewAuthContextCache(ctx, "apigw_auth_context", 10*time.Minute); err != nil {
+	if s.AuthContext, err = cs.NewAuthContextCache(ctx, "apigw_auth_context", AuthContextTTL); err != nil {
 		return nil, fmt.Errorf("cache: auth_context: %w", err)
 	}
 
-	if s.EphemeralEncryptionKey, err = pkgcache.NewGenericCache[jwk.Key](cs, ctx, "apigw_ephemeral_keys", 10*time.Minute, pkgcache.WithDecoder(jwkKeyDecoder)); err != nil {
+	if s.EphemeralEncryptionKey, err = pkgcache.NewGenericCache[jwk.Key](cs, ctx, "apigw_ephemeral_keys", AuthContextTTL, pkgcache.WithDecoder(jwkKeyDecoder)); err != nil {
 		return nil, fmt.Errorf("cache: ephemeral_keys: %w", err)
 	}
 
@@ -95,7 +140,7 @@ func New(ctx context.Context, cfg *model.Cfg, dbService *db.Service, tracer *tra
 		return nil, fmt.Errorf("cache: svg_templates: %w", err)
 	}
 
-	if s.Document, err = pkgcache.NewGenericCache[map[string]*model.CompleteDocument](cs, ctx, "apigw_documents", 5*time.Minute); err != nil {
+	if s.Document, err = pkgcache.NewGenericCache[map[string]*model.CompleteDocument](cs, ctx, "apigw_documents", DocumentTTL); err != nil {
 		return nil, fmt.Errorf("cache: documents: %w", err)
 	}
 
@@ -105,6 +150,14 @@ func New(ctx context.Context, cfg *model.Cfg, dbService *db.Service, tracer *tra
 
 	if s.VCINonce, err = pkgcache.NewGenericCache[bool](cs, ctx, "apigw_vci_nonce", 1*time.Hour); err != nil {
 		return nil, fmt.Errorf("cache: vci_nonce: %w", err)
+	}
+
+	if s.IssuanceStatus, err = pkgcache.NewGenericCache[*IssuanceStatusRecord](cs, ctx, "apigw_issuance_status", IssuanceStatusTTL); err != nil {
+		return nil, fmt.Errorf("cache: issuance_status: %w", err)
+	}
+
+	if s.NotificationBinding, err = pkgcache.NewGenericCache[string](cs, ctx, "apigw_notification_ids", IssuanceStatusTTL); err != nil {
+		return nil, fmt.Errorf("cache: notification_ids: %w", err)
 	}
 
 	if s.JWKS, err = pkgcache.NewGenericCache[[]byte](cs, ctx, "apigw_jwks", 15*time.Minute); err != nil {
@@ -125,6 +178,14 @@ func New(ctx context.Context, cfg *model.Cfg, dbService *db.Service, tracer *tra
 
 	if s.SignedMetadata, err = pkgcache.NewGenericCache[string](cs, ctx, "apigw_signed_metadata", 1*time.Hour); err != nil {
 		return nil, fmt.Errorf("cache: signed_metadata: %w", err)
+	}
+
+	if s.RateLimit, err = cs.NewRateLimitCounter(ctx, "apigw_rate_limit"); err != nil {
+		return nil, fmt.Errorf("cache: rate_limit: %w", err)
+	}
+
+	if s.OIDCRPRenewalLock, err = cs.NewLocker(ctx, "apigw_oidcrp_renewal_lock"); err != nil {
+		return nil, fmt.Errorf("cache: oidcrp_renewal_lock: %w", err)
 	}
 
 	// Resolve HA-shared session keys (atomic upsert in MongoDB when HA, ephemeral otherwise).

@@ -10,20 +10,23 @@ import (
 	"strings"
 	"time"
 
+	verifierdocs "github.com/SUNET/vc/docs/verifier"
 	"github.com/SUNET/vc/internal/verifier/apiv1"
 	"github.com/SUNET/vc/internal/verifier/cache"
 	"github.com/SUNET/vc/internal/verifier/middleware"
 	"github.com/SUNET/vc/internal/verifier/notify"
 	"github.com/SUNET/vc/internal/verifier/staticembed"
+	"github.com/SUNET/vc/internal/webvendor"
 	"github.com/SUNET/vc/pkg/httphelpers"
 	"github.com/SUNET/vc/pkg/logger"
 	"github.com/SUNET/vc/pkg/model"
+	"github.com/SUNET/vc/pkg/openidfederation"
+	"github.com/SUNET/vc/pkg/pki"
+	"github.com/SUNET/vc/pkg/swaggerui"
 	"github.com/SUNET/vc/pkg/trace"
 
 	"github.com/gin-contrib/cors"
 	"github.com/gin-contrib/sessions"
-	swaggerFiles "github.com/swaggo/files"
-	ginSwagger "github.com/swaggo/gin-swagger"
 
 	"github.com/gin-gonic/gin"
 )
@@ -45,6 +48,13 @@ type Service struct {
 	tokenLimiter     *middleware.RateLimiter
 	authorizeLimiter *middleware.RateLimiter
 	registerLimiter  *middleware.RateLimiter
+	registerAuth     gin.HandlerFunc
+
+	// openidFederationService is nil when OpenID Federation is not enabled.
+	// Built once here rather than per-request, since constructing a signer
+	// forces key material to be (re)loaded every time (expensive, especially
+	// with PKCS#11/HSM).
+	openidFederationService *openidfederation.Service
 }
 
 // New creates a new httpserver service
@@ -64,18 +74,8 @@ func New(ctx context.Context, cfg *model.Cfg, apiv1 *apiv1.Client, notify *notif
 		tokenLimiter:     middleware.NewRateLimiter(rateLimitConfig.TokenRequestsPerMinute, rateLimitConfig.TokenBurst),
 		authorizeLimiter: middleware.NewRateLimiter(rateLimitConfig.AuthorizeRequestsPerMinute, rateLimitConfig.AuthorizeBurst),
 		registerLimiter:  middleware.NewRateLimiter(rateLimitConfig.RegisterRequestsPerMinute, rateLimitConfig.RegisterBurst),
-		sessionsOptions: sessions.Options{
-			Path:     "/",
-			Domain:   "",
-			MaxAge:   900,
-			Secure:   false,
-			HttpOnly: true,
-			SameSite: http.SameSiteLaxMode,
-		},
-	}
-
-	if s.cfg.Verifier.APIServer.TLS.Enable {
-		s.sessionsOptions.Secure = true
+		registerAuth:     func(c *gin.Context) { c.Next() },
+		sessionsOptions:  userSessionOptions(cfg),
 	}
 
 	// Session keys resolved by the cache service (HA-shared or ephemeral).
@@ -103,31 +103,33 @@ func New(ctx context.Context, cfg *model.Cfg, apiv1 *apiv1.Client, notify *notif
 		s.gin.Use(cors.New(corsConfig))
 	}
 
+	// Built only when registration is served. The constructor reads the
+	// static token file and refuses a malformed one, and that check exists
+	// to keep an unusable credential from silently rejecting every
+	// registration - with the endpoint closed there is nothing left for it
+	// to guard, so a deployment that has closed registration is free to
+	// retire the file. The config loader drops the stanza itself in that
+	// state (configuration.dropInertRegistrationAuth), so this guard is
+	// what keeps the two from disagreeing if a config reaches here by
+	// another path. Re-enable registration and both run again, at the
+	// startup where they matter.
+	if s.cfg.Verifier.Outbound.OIDCProvider.DynamicRegistrationEnabled() {
+		s.registerAuth, err = middleware.NewRegistrationAuthMiddleware(s.cfg, s.log.New("registration_auth"))
+		if err != nil {
+			return nil, err
+		}
+	}
+
 	rgRoot, err := s.httpHelpers.Server.Default(ctx, s.server, s.gin, s.cfg.Verifier.APIServer)
 	if err != nil {
 		return nil, err
 	}
 
-	s.gin.StaticFS("/static", http.FS(staticembed.FS))
+	if err := mountStaticAssets(s.gin); err != nil {
+		return nil, err
+	}
 
-	tmpl := template.New("").Funcs(template.FuncMap{
-		"toJSON": func(v any) string {
-			cleaned := cleanUnresolvedMarkersForDisplay(v)
-			b, _ := json.MarshalIndent(cleaned, "", "  ")
-			return string(b)
-		},
-		"json": func(v any) (any, error) {
-			jsonBytes, err := json.Marshal(v)
-			if err != nil {
-				return "", err
-			}
-			return template.JS(string(jsonBytes)), nil //#nosec G203 -- json.Marshal output is safe
-		},
-		"claimsTree": func(credential map[string]any) template.HTML {
-			return template.HTML(renderClaimsTree(credential)) //#nosec G203 -- internally generated HTML
-		},
-	})
-	s.gin.SetHTMLTemplate(template.Must(tmpl.ParseFS(staticembed.FS, "*.html")))
+	s.gin.SetHTMLTemplate(htmlTemplates())
 
 	s.httpHelpers.Server.RegEndpoint(ctx, rgRoot, http.MethodGet, "/", http.StatusOK, s.endpointIndex)
 
@@ -139,8 +141,14 @@ func New(ctx context.Context, cfg *model.Cfg, apiv1 *apiv1.Client, notify *notif
 	// OIDC Discovery
 	s.httpHelpers.Server.RegEndpoint(ctx, rgRoot, http.MethodGet, ".well-known/openid-configuration", http.StatusOK, s.endpointOIDCDiscovery)
 
+	// OpenID Federation entity configuration
+	s.httpHelpers.Server.RegEndpoint(ctx, rgRoot, http.MethodGet, ".well-known/openid-federation", http.StatusOK, s.endpointOpenIDFederationEntityConfig)
+
 	// JWKS
 	s.httpHelpers.Server.RegEndpoint(ctx, rgRoot, http.MethodGet, "jwks", http.StatusOK, s.endpointJWKS)
+
+	// DID Document (did:web)
+	s.httpHelpers.Server.RegEndpoint(ctx, rgRoot, http.MethodGet, ".well-known/did.json", http.StatusOK, s.endpointDIDDocument)
 
 	// UserInfo endpoint
 	s.httpHelpers.Server.RegEndpoint(ctx, rgRoot, http.MethodGet, "userinfo", http.StatusOK, s.endpointUserInfo)
@@ -173,7 +181,72 @@ func New(ctx context.Context, cfg *model.Cfg, apiv1 *apiv1.Client, notify *notif
 	})
 
 	// Dynamic Client Registration (RFC 7591/7592) with rate limiting
-	rgRoot.POST("register", s.registerLimiter.Middleware(), func(c *gin.Context) {
+	s.registerDynamicClientRegistrationEndpoints(ctx, rgRoot)
+
+	// Original verifier verification endpoints (with user session)
+	sgVerification := rgOAuthSession.Group("/verification")
+	for _, r := range sessionVerificationRoutes {
+		s.httpHelpers.Server.RegEndpoint(ctx, sgVerification, r.method, r.path, r.status, r.handler(s))
+	}
+
+	// OIDC-flow OpenID4VP endpoints
+	rgOIDCVerification := rgRoot.Group("/verification")
+	for _, r := range oidcVerificationRoutes {
+		s.httpHelpers.Server.RegEndpoint(ctx, rgOIDCVerification, r.method, r.path, r.status, r.handler(s))
+	}
+
+	// UI Endpoints
+	s.httpHelpers.Server.RegEndpoint(ctx, rgRoot, http.MethodGet, "qr/:session_id", http.StatusOK, s.endpointQRCode)
+	// TODO(masv): no polling, use WebSocket or Server-Sent Events instead
+	s.httpHelpers.Server.RegEndpoint(ctx, rgRoot, http.MethodGet, "poll/:session_id", http.StatusOK, s.endpointPollSession)
+
+	s.httpHelpers.Server.RegEndpoint(ctx, rgRoot, http.MethodGet, "payment", http.StatusOK, s.endpointPaymentPage)
+
+	rgUI := rgOAuthSession.Group("/ui")
+	s.httpHelpers.Server.RegEndpoint(ctx, rgUI, http.MethodPost, "/interaction", http.StatusOK, s.endpointUIInteraction)
+	s.httpHelpers.Server.RegEndpoint(ctx, rgUI, http.MethodGet, "/notify", http.StatusOK, s.endpointUINotify)
+	s.httpHelpers.Server.RegEndpoint(ctx, rgUI, http.MethodGet, "/metadata", http.StatusOK, s.endpointUIMetadata)
+	s.httpHelpers.Server.RegEndpoint(ctx, rgUI, http.MethodGet, "/result", http.StatusOK, s.endpointUIResult)
+	s.httpHelpers.Server.RegEndpoint(ctx, rgUI, http.MethodGet, "/completion", http.StatusOK, s.endpointUICompletion)
+	s.httpHelpers.Server.RegEndpoint(ctx, rgUI, http.MethodGet, "/resume", http.StatusOK, s.endpointUIResume)
+
+	rgDocs := rgRoot.Group("/swagger")
+	rgDocs.GET("/*any", swaggerui.Handler(verifierdocs.Spec))
+
+	// Run http server
+	go func() {
+		err := s.httpHelpers.Server.ListenAndServe(ctx, s.server, s.cfg.Verifier.APIServer)
+		if err != nil {
+			s.log.Trace("listen_error", "error", err)
+		}
+	}()
+
+	if fedCfg := cfg.Verifier.OpenIDFederation; fedCfg != nil && fedCfg.Enabled {
+		fedSigner := pki.NewSignerConfig(cfg.Verifier.KeyConfig)
+		s.openidFederationService = openidfederation.New(fedCfg, fedSigner, cfg.Verifier.PublicURL)
+	}
+
+	s.log.Info("Started")
+
+	return s, nil
+}
+
+// registerDynamicClientRegistrationEndpoints registers the RFC 7591
+// registration endpoint and the RFC 7592 client configuration endpoints that
+// go with it, unless the deployment has closed registration.
+//
+// Closed means the routes are never registered, so gin answers 404 - the same
+// answer a build without the feature would give, and the one that pairs with
+// leaving registration_endpoint out of the discovery document. An endpoint
+// that exists only to refuse would still invite clients to try it.
+func (s *Service) registerDynamicClientRegistrationEndpoints(ctx context.Context, rgRoot *gin.RouterGroup) {
+	if !s.cfg.Verifier.Outbound.OIDCProvider.DynamicRegistrationEnabled() {
+		s.log.Info("Dynamic client registration is disabled; /register endpoints are not served and registration_endpoint is omitted from discovery metadata")
+
+		return
+	}
+
+	rgRoot.POST("register", s.registerLimiter.Middleware(), s.registerAuth, func(c *gin.Context) {
 		response, err := s.endpointRegisterClient(ctx, c)
 		if err != nil {
 			s.handleOAuthError(c, err)
@@ -184,51 +257,26 @@ func New(ctx context.Context, cfg *model.Cfg, apiv1 *apiv1.Client, notify *notif
 	s.httpHelpers.Server.RegEndpoint(ctx, rgRoot, http.MethodGet, "register/:client_id", http.StatusOK, s.endpointGetClientConfiguration)
 	s.httpHelpers.Server.RegEndpoint(ctx, rgRoot, http.MethodPut, "register/:client_id", http.StatusOK, s.endpointUpdateClient)
 	s.httpHelpers.Server.RegEndpoint(ctx, rgRoot, http.MethodDelete, "register/:client_id", http.StatusNoContent, s.endpointDeleteClient)
-
-	// Original verifier verification endpoints (with user session)
-	sgVerification := rgOAuthSession.Group("/verification")
-	s.httpHelpers.Server.RegEndpoint(ctx, sgVerification, http.MethodGet, "request-object", http.StatusOK, s.endpointVerificationRequestObject)
-	s.httpHelpers.Server.RegEndpoint(ctx, sgVerification, http.MethodPost, "direct_post", http.StatusOK, s.endpointVerificationDirectPost)
-	s.httpHelpers.Server.RegEndpoint(ctx, sgVerification, http.MethodGet, "callback", http.StatusOK, s.endpointVerificationCallback)
-
-	// OIDC-flow OpenID4VP endpoints
-	rgOIDCVerification := rgRoot.Group("/verification")
-	s.httpHelpers.Server.RegEndpoint(ctx, rgOIDCVerification, http.MethodGet, "request-object/:session_id", http.StatusOK, s.endpointOIDCRequestObject)
-	s.httpHelpers.Server.RegEndpoint(ctx, rgOIDCVerification, http.MethodPost, "oidc-direct_post", http.StatusOK, s.endpointOIDCDirectPost)
-	s.httpHelpers.Server.RegEndpoint(ctx, rgOIDCVerification, http.MethodGet, "oidc-callback", http.StatusOK, s.endpointOIDCCallback)
-	s.httpHelpers.Server.RegEndpoint(ctx, rgOIDCVerification, http.MethodPost, "session-preference", http.StatusOK, s.endpointSessionPreference)
-	s.httpHelpers.Server.RegEndpoint(ctx, rgOIDCVerification, http.MethodGet, "display/:session_id", http.StatusOK, s.endpointCredentialDisplay)
-	s.httpHelpers.Server.RegEndpoint(ctx, rgOIDCVerification, http.MethodPost, "confirm/:session_id", http.StatusOK, s.endpointConfirmCredentialDisplay)
-
-	// UI Endpoints
-	s.httpHelpers.Server.RegEndpoint(ctx, rgRoot, http.MethodGet, "qr/:session_id", http.StatusOK, s.endpointQRCode)
-	// TODO(masv): no polling, use WebSocket or Server-Sent Events instead
-	s.httpHelpers.Server.RegEndpoint(ctx, rgRoot, http.MethodGet, "poll/:session_id", http.StatusOK, s.endpointPollSession)
-
-	rgUI := rgOAuthSession.Group("/ui")
-	s.httpHelpers.Server.RegEndpoint(ctx, rgUI, http.MethodPost, "/interaction", http.StatusOK, s.endpointUIInteraction)
-	s.httpHelpers.Server.RegEndpoint(ctx, rgUI, http.MethodGet, "/notify", http.StatusOK, s.endpointUINotify)
-	s.httpHelpers.Server.RegEndpoint(ctx, rgUI, http.MethodGet, "/metadata", http.StatusOK, s.endpointUIMetadata)
-
-	rgDocs := rgRoot.Group("/swagger")
-	rgDocs.GET("/*any", ginSwagger.WrapHandler(swaggerFiles.Handler))
-
-	// Run http server
-	go func() {
-		err := s.httpHelpers.Server.ListenAndServe(ctx, s.server, s.cfg.Verifier.APIServer)
-		if err != nil {
-			s.log.Trace("listen_error", "error", err)
-		}
-	}()
-
-	s.log.Info("Started")
-
-	return s, nil
 }
 
 // Close closing httpserver
 func (s *Service) Close(ctx context.Context) error {
 	s.log.Info("Stopping")
+
+	// Graceful, not just a log line. Shutdown stops accepting connections
+	// and waits for the handlers already running, which is what makes
+	// "the server has stopped" mean anything to whatever is torn down
+	// next - cmd/verifier closes the Vega verifier-key store after this,
+	// and a verification still in flight has a key file it is about to
+	// open (SUNET/vc#656 review).
+	//
+	// Bounded by the caller's context. An error is returned rather than
+	// swallowed, but it is not fatal: the process is exiting either way,
+	// and the key store refuses to delete a pinned file regardless.
+	if err := s.server.Shutdown(ctx); err != nil {
+		s.log.Error(err, "graceful shutdown did not complete")
+		return err
+	}
 	return nil
 }
 
@@ -364,4 +412,108 @@ func cleanUnresolvedMarkersForDisplay(v any) any {
 	default:
 		return v
 	}
+}
+
+// defaultUserSessionMaxAge is the lifetime of the verifier-OP's user session
+// cookie when oidc_provider is absent. It is the value this was hardcoded at.
+const defaultUserSessionMaxAge = 900
+
+// userSessionMaxAge is the lifetime, in seconds, of the verifier_user_session
+// cookie - the OP's own session with the end user.
+//
+// oidc_provider.session_duration is the key named for this, and it was read
+// nowhere: the cookie was pinned at 900 seconds whatever an operator wrote
+// (SUNET/vc#756). Its documented default is 3600, so a deployment that never
+// touched the key now gets the hour its configuration has always said it
+// would, rather than fifteen minutes.
+// userSessionOptions builds the cookie options for verifier_user_session.
+//
+// Kept whole and in one place so the cookie's lifetime can be read back in a
+// test. Spread across the constructor, nothing observed what MaxAge ended up
+// as, which is how it stayed pinned at 900 seconds while the key meant to
+// set it went unread (SUNET/vc#756).
+func userSessionOptions(cfg *model.Cfg) sessions.Options {
+	secure := false
+	if cfg != nil && cfg.Verifier != nil {
+		secure = cfg.Verifier.APIServer.TLS.Enable
+	}
+
+	return sessions.Options{
+		Path:     "/",
+		Domain:   "",
+		MaxAge:   userSessionMaxAge(cfg),
+		Secure:   secure,
+		HttpOnly: true,
+		SameSite: http.SameSiteLaxMode,
+	}
+}
+
+func userSessionMaxAge(cfg *model.Cfg) int {
+	if cfg == nil || cfg.Verifier == nil {
+		return defaultUserSessionMaxAge
+	}
+	if op := cfg.Verifier.Outbound.OIDCProvider; op != nil && op.SessionDuration > 0 {
+		return op.SessionDuration
+	}
+	return defaultUserSessionMaxAge
+}
+
+// staticCacheHeaders tags a response under prefix with the ETag of the file
+// it is about to serve, and asks the browser to revalidate rather than
+// assume.
+//
+// Set BEFORE the file server runs, which is what makes the conditional
+// request work: net/http's serveContent reads the ETag back off the
+// response header when it evaluates If-None-Match, so a handler that has
+// already set one gets 304 handling for free and does not have to
+// implement it.
+//
+// A path with no entry is left alone rather than given a fabricated
+// validator - there is no such file, and the file server will say so.
+func staticCacheHeaders(prefix string, etags map[string]string) gin.HandlerFunc {
+	return func(c *gin.Context) {
+		if p := c.Request.URL.Path; strings.HasPrefix(p, prefix) {
+			if etag, ok := etags[strings.TrimPrefix(p, strings.TrimSuffix(prefix, "/"))]; ok {
+				c.Header("ETag", etag)
+				c.Header("Cache-Control", "public, no-cache")
+			}
+		}
+		c.Next()
+	}
+}
+
+// mountStaticAssets serves /static with content-hash ETags so a redeploy is not
+// masked by a browser's cache; embed.FS reports no modification time, so
+// without an ETag there is no validator. See webvendor.StaticETags.
+func mountStaticAssets(engine *gin.Engine) error {
+	assets := webvendor.Overlay(staticembed.FS)
+	etags, err := webvendor.StaticETags(assets)
+	if err != nil {
+		return err
+	}
+	engine.Use(staticCacheHeaders("/static/", etags))
+	engine.StaticFS("/static", http.FS(assets))
+	return nil
+}
+
+// htmlTemplates parses the embedded HTML with the view helpers the templates call.
+func htmlTemplates() *template.Template {
+	tmpl := template.New("").Funcs(template.FuncMap{
+		"toJSON": func(v any) string {
+			cleaned := cleanUnresolvedMarkersForDisplay(v)
+			b, _ := json.MarshalIndent(cleaned, "", "  ")
+			return string(b)
+		},
+		"json": func(v any) (any, error) {
+			jsonBytes, err := json.Marshal(v)
+			if err != nil {
+				return "", err
+			}
+			return template.JS(string(jsonBytes)), nil //#nosec G203 -- json.Marshal output is safe
+		},
+		"claimsTree": func(credential map[string]any) template.HTML {
+			return template.HTML(renderClaimsTree(credential)) //#nosec G203 -- internally generated HTML
+		},
+	})
+	return template.Must(tmpl.ParseFS(staticembed.FS, "*.html"))
 }

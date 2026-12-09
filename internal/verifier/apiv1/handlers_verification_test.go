@@ -155,7 +155,7 @@ func TestVerificationCallback(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			client, _ := CreateTestClientWithMock(nil)
+			client, _ := CreateTestClientWithMock(t, nil)
 
 			// Setup credential cache if needed
 			if tt.setupCache {
@@ -305,7 +305,7 @@ func TestVerificationDirectPost(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			client, _ := CreateTestClientWithMock(nil)
+			client, _ := CreateTestClientWithMock(t, nil)
 
 			// Set up notify service
 			log := logger.NewSimple("test")
@@ -327,7 +327,7 @@ func TestVerificationDirectPost(t *testing.T) {
 
 			// Generate ephemeral key and store it
 			kid := "test-ephemeral-kid"
-			_, ephemeralPubJWK, err := client.openid4vp.EphemeralKeyCache.GenerateAndStore(kid)
+			_, ephemeralPubJWK, err := client.ephemeralEncryptionKey(ctx, kid)
 			require.NoError(t, err)
 
 			// Create auth context
@@ -386,6 +386,117 @@ func TestVerificationDirectPost(t *testing.T) {
 	}
 }
 
+// TestVerificationDirectPost_SameDeviceDecision covers the branch that
+// selects between same-device (return redirect_uri) and cross-device (omit
+// it): the explicit WalletFollowsRedirect flag on the auth context, plus an
+// implicit same-device signal from req.DCAPI.
+func TestVerificationDirectPost_SameDeviceDecision(t *testing.T) {
+	ctx := t.Context()
+
+	sigKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	require.NoError(t, err)
+
+	tests := []struct {
+		name                  string
+		walletFollowsRedirect bool
+		dcAPI                 bool
+		wantRedirectURI       bool
+	}{
+		{
+			name:                  "cross-device: no flag, no dc_api",
+			walletFollowsRedirect: false,
+			dcAPI:                 false,
+			wantRedirectURI:       false,
+		},
+		{
+			name:                  "same-device: explicit flag",
+			walletFollowsRedirect: true,
+			dcAPI:                 false,
+			wantRedirectURI:       true,
+		},
+		{
+			name:                  "same-device: dc_api implies in-tab response",
+			walletFollowsRedirect: false,
+			dcAPI:                 true,
+			wantRedirectURI:       true,
+		},
+		{
+			name:                  "same-device: both signals",
+			walletFollowsRedirect: true,
+			dcAPI:                 true,
+			wantRedirectURI:       true,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			client, _ := CreateTestClientWithMock(t, nil)
+
+			log := logger.NewSimple("test")
+			notifyService, _ := notify.New(ctx, client.cfg, log)
+			client.notify = notifyService
+
+			openid4vpClient, _ := openid4vp.New(ctx, &openid4vp.Config{})
+			client.openid4vp = openid4vpClient
+
+			client.jwtTrustVerifier = trust.NewJWTTrustVerifier(trust.JWTTrustVerifierConfig{
+				TrustEvaluator: trust.NewAllowAllEvaluator(),
+				JWKSResolver:   trust.NewJWKSKeyResolver(trust.JWKSResolverConfig{}),
+				ParseX5C:       func(x5cRaw any) ([]*x509.Certificate, error) { return jose.ParseX5CHeader(x5cRaw) },
+				ParseJWK:       jose.ParseJWKToPublicKey,
+				Log:            log,
+			})
+
+			kid := "test-ephemeral-kid-same-device"
+			_, ephemeralPubJWK, err := client.ephemeralEncryptionKey(ctx, kid)
+			require.NoError(t, err)
+
+			state := "test-state-same-device-" + tt.name
+			nonce := "test-nonce-same-device"
+			authCtx := &cache.AuthorizationContext{
+				SessionID:                "test-session-same-device",
+				State:                    state,
+				Nonce:                    nonce,
+				ClientID:                 "x509_san_dns:verifier.example.com",
+				Scopes:                   []string{"pid"},
+				EphemeralEncryptionKeyID: kid,
+				WalletFollowsRedirect:    tt.walletFollowsRedirect,
+			}
+			require.NoError(t, client.cacheService.AuthContext.Save(ctx, authCtx))
+
+			vpToken := createTestSDJWT(t, sigKey, map[string]any{"given_name": "John"}, nonce, authCtx.ClientID)
+			vpResponse := openid4vp.VPResponse{
+				VPToken: map[string][]string{"pid": {vpToken}},
+				State:   state,
+			}
+			vpResponseBytes, err := json.Marshal(vpResponse)
+			require.NoError(t, err)
+
+			encrypted, err := jwe.Encrypt(vpResponseBytes,
+				jwe.WithKey(jwa.ECDH_ES(), ephemeralPubJWK),
+				jwe.WithContentEncryption(jwa.A256GCM()),
+			)
+			require.NoError(t, err)
+
+			req := &VerificationDirectPostRequest{
+				Response: string(encrypted),
+				DCAPI:    tt.dcAPI,
+			}
+
+			resp, err := client.VerificationDirectPost(ctx, req)
+			require.NoError(t, err)
+			require.NotNil(t, resp)
+
+			if tt.wantRedirectURI {
+				assert.NotEmpty(t, resp.RedirectURI, "same-device flow must return redirect_uri")
+				assert.Contains(t, resp.RedirectURI, "/verification/callback?response_code=")
+			} else {
+				assert.Empty(t, resp.RedirectURI, "cross-device flow must not return redirect_uri")
+			}
+		})
+	}
+}
+
 // TestVerificationDirectPostDecoyDisclosure verifies that a decoy disclosure
 // (not referenced in _sd) is ignored during claim validation. A fake birthdate
 // decoy should NOT satisfy age_over validation when the real credential lacks it.
@@ -395,7 +506,7 @@ func TestVerificationDirectPostDecoyDisclosure(t *testing.T) {
 	sigKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 	require.NoError(t, err)
 
-	client, _ := CreateTestClientWithMock(nil)
+	client, _ := CreateTestClientWithMock(t, nil)
 	log := logger.NewSimple("test")
 	notifyService, _ := notify.New(ctx, client.cfg, log)
 	client.notify = notifyService
@@ -412,7 +523,7 @@ func TestVerificationDirectPostDecoyDisclosure(t *testing.T) {
 	})
 
 	kid := "test-ephemeral-kid"
-	_, ephemeralPubJWK, err := client.openid4vp.EphemeralKeyCache.GenerateAndStore(kid)
+	_, ephemeralPubJWK, err := client.ephemeralEncryptionKey(ctx, kid)
 	require.NoError(t, err)
 
 	state := "test-state-decoy"
@@ -471,6 +582,13 @@ func createTestSDJWT(t *testing.T, key *ecdsa.PrivateKey, claims map[string]any,
 // (disclosures not referenced in the _sd array). These should be ignored during validation.
 func createTestSDJWTWithDecoys(t *testing.T, key *ecdsa.PrivateKey, claims map[string]any, decoys map[string]any, nonce, audience string) string {
 	t.Helper()
+	return createTestSDJWTWithKBClaims(t, key, claims, decoys, nonce, audience, nil)
+}
+
+// createTestSDJWTWithKBClaims is createTestSDJWTWithDecoys with extra claims
+// merged into the Key Binding JWT (transaction_data_hashes, amr, jti, ...).
+func createTestSDJWTWithKBClaims(t *testing.T, key *ecdsa.PrivateKey, claims map[string]any, decoys map[string]any, nonce, audience string, extraKB map[string]any) string {
+	t.Helper()
 
 	// Build selective disclosures: [salt, claim_name, value]
 	// and compute their hashes for the _sd array
@@ -497,43 +615,65 @@ func createTestSDJWTWithDecoys(t *testing.T, key *ecdsa.PrivateKey, claims map[s
 	}
 
 	// Build issuer JWT with embedded JWK for trust verification
-	issuerClaims := jwt.MapClaims{
-		"iss": "https://issuer.example.com",
-		"iat": time.Now().Unix(),
-		"vct": "urn:test:credential",
-		"_sd": sdHashes,
-	}
-
-	issuerToken := jwt.NewWithClaims(jwt.SigningMethodES256, issuerClaims)
-	// Embed public key as JWK so the trust verifier can extract it
 	keyX, keyY := ecCoordinates(t, &key.PublicKey)
-	issuerToken.Header["jwk"] = map[string]any{
+	holderJWK := map[string]any{
 		"kty": "EC",
 		"crv": "P-256",
 		"x":   base64.RawURLEncoding.EncodeToString(keyX),
 		"y":   base64.RawURLEncoding.EncodeToString(keyY),
 	}
+
+	// "_vct" is a test-only override of the credential type, not a KB claim.
+	vct := "urn:test:credential"
+	if v, ok := extraKB["_vct"].(string); ok {
+		vct = v
+	}
+	issuerClaims := jwt.MapClaims{
+		"iss": "https://issuer.example.com",
+		"iat": time.Now().Unix(),
+		"vct": vct,
+		"_sd": sdHashes,
+		// The holder this credential was issued to. These fixtures use
+		// one key for issuer and holder, so naming it here is what makes
+		// the key binding below a real proof rather than an unchecked
+		// decoration - which is what it was while nothing verified it.
+		"cnf": map[string]any{"jwk": holderJWK},
+	}
+
+	issuerToken := jwt.NewWithClaims(jwt.SigningMethodES256, issuerClaims)
+	// Embed public key as JWK so the trust verifier can extract it
+	issuerToken.Header["jwk"] = holderJWK
 	signedIssuerJWT, err := issuerToken.SignedString(key)
 	require.NoError(t, err)
 
+	// Everything the key binding JWT covers: <issuer-jwt>~<disc>~...~
+	presented := signedIssuerJWT + "~"
+	for _, d := range disclosures {
+		presented += d + "~"
+	}
+
 	// Build key binding JWT (proves holder controls the wallet)
+	sum := sha256.Sum256([]byte(presented))
 	kbClaims := jwt.MapClaims{
 		"nonce": nonce,
 		"aud":   audience,
 		"iat":   time.Now().Unix(),
+		// Ties this proof to this presentation. Without it the proof
+		// covers any presentation of the same credential, with whatever
+		// disclosures the sender picked.
+		"sd_hash": base64.RawURLEncoding.EncodeToString(sum[:]),
+	}
+	for k, v := range extraKB {
+		if k != "_vct" {
+			kbClaims[k] = v
+		}
 	}
 	kbToken := jwt.NewWithClaims(jwt.SigningMethodES256, kbClaims)
+	kbToken.Header["typ"] = "kb+jwt"
 	signedKBJWT, err := kbToken.SignedString(key)
 	require.NoError(t, err)
 
-	// Assemble: <issuer-jwt>~<disc1>~<disc2>~...~<kb-jwt>
-	parts := signedIssuerJWT + "~"
-	for _, d := range disclosures {
-		parts += d + "~"
-	}
-	parts += signedKBJWT
-
-	return parts
+	return presented + signedKBJWT
 }
 
 // ecCoordinates extracts the X and Y coordinates from a P-256 public key
@@ -548,4 +688,73 @@ func ecCoordinates(t *testing.T, pub *ecdsa.PublicKey) (x, y []byte) {
 	return raw[1:33], raw[33:65]
 }
 
+// TestVerificationDirectPostRefusesAScopeTheRequestDidNotAsk pins that a
+// response naming a scope the request does not contain is refused, and
+// refused BEFORE anything about the token is trusted.
+//
+// Worth a test of its own because it is what makes the format check's
+// remaining log-and-continue branch narrow: the only case that reaches it is
+// a session whose DCQL query is not available on this replica at all - the
+// persisted one comes back nil from Mongo and the request-object cache is
+// per-process without HA - and not "the wallet answered a scope nobody asked
+// about", which is refused here.
+func TestVerificationDirectPostRefusesAScopeTheRequestDidNotAsk(t *testing.T) {
+	ctx := t.Context()
 
+	sigKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	require.NoError(t, err)
+
+	client, _ := CreateTestClientWithMock(t, nil)
+	log := logger.NewSimple("test")
+	notifyService, _ := notify.New(ctx, client.cfg, log)
+	client.notify = notifyService
+	openid4vpClient, _ := openid4vp.New(ctx, &openid4vp.Config{})
+	client.openid4vp = openid4vpClient
+	client.jwtTrustVerifier = trust.NewJWTTrustVerifier(trust.JWTTrustVerifierConfig{
+		TrustEvaluator: trust.NewAllowAllEvaluator(),
+		JWKSResolver:   trust.NewJWKSKeyResolver(trust.JWKSResolverConfig{}),
+		ParseX5C:       func(x5cRaw any) ([]*x509.Certificate, error) { return jose.ParseX5CHeader(x5cRaw) },
+		ParseJWK:       jose.ParseJWKToPublicKey,
+		Log:            log,
+	})
+
+	kid := "refuse-unasked-kid"
+	_, ephemeralPubJWK, err := client.ephemeralEncryptionKey(ctx, kid)
+	require.NoError(t, err)
+
+	const (
+		state = "refuse-unasked-state"
+		nonce = "refuse-unasked-nonce"
+	)
+	// The request asks for "ehic" and nothing else; the session names "pid"
+	// as a scope, which is the shape a configured-but-unrequested scope has.
+	require.NoError(t, client.cacheService.AuthContext.Save(ctx, &cache.AuthorizationContext{
+		SessionID:                "refuse-unasked-session",
+		State:                    state,
+		Nonce:                    nonce,
+		ClientID:                 "x509_san_dns:verifier.example.com",
+		Scopes:                   []string{"pid"},
+		EphemeralEncryptionKeyID: kid,
+		DCQLQuery: &openid4vp.DCQL{Credentials: []openid4vp.CredentialQuery{
+			{ID: "ehic", Format: openid4vp.FormatSDJWTVC, Meta: openid4vp.MetaQuery{VCTValues: []string{"urn:eudi:ehic:1"}}},
+		}},
+	}))
+
+	vpResponseBytes, err := json.Marshal(openid4vp.VPResponse{
+		State: state,
+		VPToken: map[string][]string{
+			"pid": {createTestSDJWT(t, sigKey, map[string]any{"given_name": "Alice"}, nonce, "x509_san_dns:verifier.example.com")},
+		},
+	})
+	require.NoError(t, err)
+
+	encrypted, err := jwe.Encrypt(vpResponseBytes,
+		jwe.WithKey(jwa.ECDH_ES(), ephemeralPubJWK),
+		jwe.WithContentEncryption(jwa.A256GCM()),
+	)
+	require.NoError(t, err)
+
+	_, err = client.VerificationDirectPost(ctx, &VerificationDirectPostRequest{Response: string(encrypted)})
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "names no credential query in this request")
+}

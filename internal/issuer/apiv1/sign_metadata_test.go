@@ -7,6 +7,8 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/SUNET/vc/pkg/grpchelpers"
+
 	"github.com/SUNET/vc/internal/gen/issuer/apiv1_issuer"
 	"github.com/SUNET/vc/pkg/logger"
 	"github.com/SUNET/vc/pkg/model"
@@ -89,8 +91,15 @@ func metadataJSON(t *testing.T, m map[string]any) []byte {
 }
 
 func TestSignMetadata_Validation(t *testing.T) {
-	// Build an oversized payload once for reuse.
-	oversized := make([]byte, 64*1024+1)
+	// Build boundary payloads once for reuse: one exactly at the limit (junk,
+	// invalid JSON, so it must clear the size check but fail at JSON parsing),
+	// and one exactly one byte over (must be rejected for size before parsing
+	// is ever attempted).
+	atLimit := make([]byte, maxMetadataJSONBytes)
+	for i := range atLimit {
+		atLimit[i] = 'x'
+	}
+	oversized := make([]byte, maxMetadataJSONBytes+1)
 	for i := range oversized {
 		oversized[i] = 'x'
 	}
@@ -111,6 +120,20 @@ func TestSignMetadata_Validation(t *testing.T) {
 			},
 			wantCode:   codes.InvalidArgument,
 			wantSubstr: "metadata_json is required",
+		},
+		{
+			// Exactly at maxMetadataJSONBytes must pass the size check (i.e. not
+			// be rejected as "too large"). It's not valid JSON, so it's expected
+			// to fail one stage later, at parsing - which proves the size gate
+			// itself let it through.
+			name:         "metadata_json exactly at size limit is not rejected for size",
+			metadataJSON: func(t *testing.T) []byte { return atLimit },
+			req: &apiv1_issuer.SignMetadataRequest{
+				MetadataType: MetadataTypeVCIIssuer,
+				Iss:          testIssuerURL,
+			},
+			wantCode:   codes.InvalidArgument,
+			wantSubstr: "failed to parse metadata",
 		},
 		{
 			name:         "oversized metadata_json",
@@ -420,4 +443,22 @@ func TestSignMetadata_RateLimitExhausted(t *testing.T) {
 	require.True(t, ok)
 	assert.Equal(t, codes.ResourceExhausted, st.Code())
 	assert.Contains(t, st.Message(), "rate limit exceeded")
+}
+
+// TestMaxMetadataJSONBytes_Invariants pins the two properties the limit's
+// value depends on, so neither can be lost silently.
+func TestMaxMetadataJSONBytes_Invariants(t *testing.T) {
+	// It must stay below the transport limit, or an oversized payload fails as
+	// a generic gRPC transport error instead of the specific InvalidArgument
+	// this guard exists to produce.
+	assert.Less(t, maxMetadataJSONBytes, grpchelpers.MaxMessageBytes,
+		"the application guard must fire before the transport limit")
+
+	// And it must clear the size that was actually observed in the field: an
+	// issuer with nine configured types, three carrying registry-sourced
+	// artwork, published 2.19 MiB of Credential Issuer Metadata and silently
+	// fell back to serving it unsigned.
+	const observedMetadataBytes = 2_188_352
+	assert.Greater(t, maxMetadataJSONBytes, observedMetadataBytes,
+		"a real deployment's metadata must be signable")
 }

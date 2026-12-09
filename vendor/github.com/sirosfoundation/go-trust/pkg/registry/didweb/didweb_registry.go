@@ -15,6 +15,7 @@ import (
 
 	"github.com/sirosfoundation/go-trust/pkg/authzen"
 	"github.com/sirosfoundation/go-trust/pkg/registry"
+	"github.com/sirosfoundation/go-trust/pkg/registry/did"
 )
 
 // DIDWebRegistry implements a trust registry using the did:web method.
@@ -66,6 +67,9 @@ type VerificationMethod struct {
 	Controller   string                 `json:"controller"`
 	PublicKeyJwk map[string]interface{} `json:"publicKeyJwk,omitempty"`
 	PublicKeyHex string                 `json:"publicKeyHex,omitempty"`
+	// PublicKeyMultibase carries the key of an Ed25519VerificationKey2020 or Multikey method
+	// (multibase of multicodec || key), which is how most issuers' did:web documents publish theirs.
+	PublicKeyMultibase string `json:"publicKeyMultibase,omitempty"`
 }
 
 // NewDIDWebRegistry creates a new did:web trust registry.
@@ -198,7 +202,7 @@ func (r *DIDWebRegistry) Evaluate(ctx context.Context, req *authzen.EvaluationRe
 	}
 
 	// Success - key binding is valid
-	return &authzen.EvaluationResponse{
+	resp := &authzen.EvaluationResponse{
 		Decision: true,
 		Context: &authzen.EvaluationResponseContext{
 			Reason: map[string]interface{}{
@@ -210,7 +214,9 @@ func (r *DIDWebRegistry) Evaluate(ctx context.Context, req *authzen.EvaluationRe
 			},
 			TrustMetadata: r.didDocumentToTrustMetadata(didDoc),
 		},
-	}, nil
+	}
+	registry.AddDIDVerifierID(resp, req, didDoc.ID)
+	return resp, nil
 }
 
 // buildResolutionOnlyResponse creates an EvaluationResponse for resolution-only requests.
@@ -230,6 +236,26 @@ func (r *DIDWebRegistry) buildResolutionOnlyResponse(didDoc *DIDDocument, startT
 	}
 }
 
+// verificationMethodToMetadata converts one verification method to its trust_metadata form,
+// carrying whichever public key encoding the method was published with.
+func verificationMethodToMetadata(vm VerificationMethod) map[string]interface{} {
+	method := map[string]interface{}{
+		"id":         vm.ID,
+		"type":       vm.Type,
+		"controller": vm.Controller,
+	}
+	if vm.PublicKeyJwk != nil {
+		method["publicKeyJwk"] = vm.PublicKeyJwk
+	}
+	if vm.PublicKeyHex != "" {
+		method["publicKeyHex"] = vm.PublicKeyHex
+	}
+	if vm.PublicKeyMultibase != "" {
+		method["publicKeyMultibase"] = vm.PublicKeyMultibase
+	}
+	return method
+}
+
 // didDocumentToTrustMetadata converts a DIDDocument to the trust_metadata format.
 // Returns the full DID document structure as specified in W3C DID Core.
 func (r *DIDWebRegistry) didDocumentToTrustMetadata(didDoc *DIDDocument) map[string]interface{} {
@@ -245,18 +271,7 @@ func (r *DIDWebRegistry) didDocumentToTrustMetadata(didDoc *DIDDocument) map[str
 	if len(didDoc.VerificationMethod) > 0 {
 		verificationMethods := make([]map[string]interface{}, len(didDoc.VerificationMethod))
 		for i, vm := range didDoc.VerificationMethod {
-			method := map[string]interface{}{
-				"id":         vm.ID,
-				"type":       vm.Type,
-				"controller": vm.Controller,
-			}
-			if vm.PublicKeyJwk != nil {
-				method["publicKeyJwk"] = vm.PublicKeyJwk
-			}
-			if vm.PublicKeyHex != "" {
-				method["publicKeyHex"] = vm.PublicKeyHex
-			}
-			verificationMethods[i] = method
+			verificationMethods[i] = verificationMethodToMetadata(vm)
 		}
 		trustMeta["verificationMethod"] = verificationMethods
 	}
@@ -413,12 +428,20 @@ func (r *DIDWebRegistry) matchJWK(keyArray []interface{}, didDoc *DIDDocument) (
 	// Compare against each verification method
 	for i := range didDoc.VerificationMethod {
 		vm := &didDoc.VerificationMethod[i]
-		if vm.PublicKeyJwk == nil {
+		methodJWK := vm.PublicKeyJwk
+		if methodJWK == nil && vm.PublicKeyMultibase != "" {
+			// Multikey / Ed25519VerificationKey2020 methods publish the key as publicKeyMultibase. A method whose
+			// key cannot be decoded matches nothing; the others are still compared.
+			if jwk, err := did.DecodeMultibaseKeyJWK(vm.PublicKeyMultibase); err == nil {
+				methodJWK = jwk
+			}
+		}
+		if methodJWK == nil {
 			continue
 		}
 
 		// Compare key fields
-		if registry.JWKsMatch(requestJWK, vm.PublicKeyJwk) {
+		if registry.JWKsMatch(requestJWK, methodJWK) {
 			return true, vm, nil
 		}
 	}
@@ -449,6 +472,12 @@ func (r *DIDWebRegistry) checkPolicyConstraints(req *authzen.EvaluationRequest, 
 				},
 			}
 		}
+	}
+
+	// Check required_verification_methods: the DID document must contain every
+	// listed verificationMethod[].type (exact match, like required_services).
+	if didWebVMDenial := registry.DenyMissingVerificationMethods(req.Context, didDoc.VerificationMethod, verificationMethodType, startTime); didWebVMDenial != nil {
+		return didWebVMDenial
 	}
 
 	// Check required_services: DID document must have specific service types
@@ -599,3 +628,6 @@ func (r *DIDWebRegistry) Refresh(ctx context.Context) error {
 func (r *DIDWebRegistry) SetHTTPClient(client *http.Client) {
 	r.httpClient = client
 }
+
+// verificationMethodType returns the verification method's type string.
+func verificationMethodType(m VerificationMethod) string { return m.Type }

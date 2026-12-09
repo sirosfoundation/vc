@@ -61,7 +61,7 @@ func TestAllow(t *testing.T) {
 			redirectURI: "https://example.com/callback",
 			scope:       "el",
 			clients:     mockClients,
-			want:        want{client: nil, err: errors.New("requested scope is not allowed for this client")},
+			want:        want{client: nil, err: errors.New(`scope "el" is not allowed for client "client_2" (allowed: diploma, elm)`)},
 		},
 		{
 			name:        "client not in config",
@@ -69,7 +69,7 @@ func TestAllow(t *testing.T) {
 			redirectURI: "https://example.com/callback",
 			scope:       "openid",
 			clients:     mockClients,
-			want:        want{client: nil, err: errors.New("client not found in config")},
+			want:        want{client: nil, err: ErrClientNotFound},
 		},
 		{
 			name:        "redirect url trailing slash",
@@ -77,7 +77,7 @@ func TestAllow(t *testing.T) {
 			redirectURI: "https://example.com/callback/",
 			scope:       "ehic",
 			clients:     mockClients,
-			want:        want{client: nil, err: errors.New("redirect_uri does not match any allowed URI")},
+			want:        want{client: nil, err: errors.New(`redirect_uri "https://example.com/callback/" does not match any of the 1 URIs configured for client "client_1" (allowed: https://example.com/callback)`)},
 		},
 		{
 			name:        "client with no redirect URIs configured",
@@ -85,7 +85,7 @@ func TestAllow(t *testing.T) {
 			redirectURI: "https://example.com/callback",
 			scope:       "ehic",
 			clients:     mockClients,
-			want:        want{client: nil, err: errors.New("no redirect_uri configured for client")},
+			want:        want{client: nil, err: errors.New(`client "client_no_redirect" has no redirect_uri configured`)},
 		},
 		{
 			name:        "nil client value in config",
@@ -93,7 +93,7 @@ func TestAllow(t *testing.T) {
 			redirectURI: "https://example.com/callback",
 			scope:       "ehic",
 			clients:     mockClients,
-			want:        want{client: nil, err: errors.New("client not found in config")},
+			want:        want{client: nil, err: ErrClientNotFound},
 		},
 	}
 
@@ -223,5 +223,85 @@ func TestRedirectURIsContains(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			assert.Equal(t, tt.expected, tt.uris.Contains(tt.check))
 		})
+	}
+}
+
+func TestValidateRedirectURIScheme(t *testing.T) {
+	tts := []struct {
+		name        string
+		redirectURI string
+		wantErr     bool
+	}{
+		{name: "https is allowed", redirectURI: "https://example.com/callback", wantErr: false},
+		{name: "http is allowed", redirectURI: "http://example.com/callback", wantErr: false},
+		{
+			// Native wallet deep-link schemes (RFC 8252) must keep working --
+			// this is exactly the shape the EUDI reference wallet uses.
+			name:        "custom app scheme is allowed",
+			redirectURI: "eu.europa.ec.euidi://authorization",
+			wantErr:     false,
+		},
+		{name: "javascript scheme is rejected", redirectURI: "javascript:alert(document.cookie)", wantErr: true},
+		{name: "JAVASCRIPT scheme is rejected case-insensitively", redirectURI: "JAVASCRIPT:alert(1)", wantErr: true},
+		{name: "data scheme is rejected", redirectURI: "data:text/html,<script>alert(1)</script>", wantErr: true},
+		{name: "vbscript scheme is rejected", redirectURI: "vbscript:msgbox(1)", wantErr: true},
+		{name: "file scheme is rejected", redirectURI: "file:///etc/passwd", wantErr: true},
+		{name: "no scheme is rejected", redirectURI: "//example.com/callback", wantErr: true},
+		{name: "empty string is rejected", redirectURI: "", wantErr: true},
+	}
+
+	for _, tt := range tts {
+		t.Run(tt.name, func(t *testing.T) {
+			err := ValidateRedirectURIScheme(tt.redirectURI)
+			if tt.wantErr {
+				assert.Error(t, err)
+			} else {
+				assert.NoError(t, err)
+			}
+		})
+	}
+}
+
+// The Authorization Challenge Endpoint is browserless, so a registered
+// wallet may have no callback at all - draft-ietf-oauth-first-party-apps
+// makes redirect_uri optional on its request. Validating such a wallet
+// through Allow refused it with a redirect_uri mismatch, and the only way
+// past that was a wallet attestation the deployment may not use.
+//
+// The requirement is dropped; the check is not. A redirect_uri that IS
+// sent must still match, because a wrong one is wrong on any endpoint.
+func TestAllowWithoutRedirect(t *testing.T) {
+	clients := Clients{"wallet-1": {
+		RedirectURIs: RedirectURIs{"https://wallet.example/cb"},
+		Scopes:       []string{"pid"},
+	}}
+
+	// The precondition that makes the rest meaningful: Allow really does
+	// refuse this wallet when it sends no redirect_uri.
+	if _, err := clients.Allow("wallet-1", "", "pid"); err == nil {
+		t.Fatal("Allow must still require a redirect_uri; this test is about the variant that does not")
+	}
+
+	if _, err := clients.AllowWithoutRedirect("wallet-1", "", "pid"); err != nil {
+		t.Fatalf("a browserless request from a registered wallet must be allowed: %v", err)
+	}
+
+	// Sent and correct.
+	if _, err := clients.AllowWithoutRedirect("wallet-1", "https://wallet.example/cb", "pid"); err != nil {
+		t.Fatalf("a matching redirect_uri must still be allowed: %v", err)
+	}
+
+	// Sent and wrong: still refused, which is the half that must not be
+	// lost. Dropping the requirement is not dropping the check.
+	if _, err := clients.AllowWithoutRedirect("wallet-1", "https://attacker.example/cb", "pid"); err == nil {
+		t.Fatal("a redirect_uri that does not match must be refused even where one is optional")
+	}
+
+	// And the scope is validated either way.
+	if _, err := clients.AllowWithoutRedirect("wallet-1", "", "not-allowed"); err == nil {
+		t.Fatal("the scope check must survive")
+	}
+	if _, err := clients.AllowWithoutRedirect("unknown", "", "pid"); !errors.Is(err, ErrClientNotFound) {
+		t.Fatalf("an unknown client must still be ErrClientNotFound, got %v", err)
 	}
 }

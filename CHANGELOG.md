@@ -1,75 +1,36 @@
 # Changelog
 
-## [Unreleased]
+## v0.8.4 - 2026-12-01
 
-### Breaking Changes
+Participants: Magnus Svensson (masv3971)
 
-- **Configuration Refactoring**: Migrated to centralized `key_config` using `pki.KeyConfig` across all services. All signing key configurations now use the unified PKI package structure. Existing configurations will fail validation without these updates.
-  
-  **Migration:** Update your configuration files with the new `key_config` structure:
-  
-  **Issuer** (see `issuer` section in [config.yaml](config.yaml)):
-  ```yaml
-  issuer:
-    key_config:
-      private_key_path: "/pki/signing_ec_private.pem"
-      chain_path: "/pki/signing_ec_chain.pem"
-  ```
-  
-  **Verifier** (see `verifier` section in [config.yaml](config.yaml)):
-  ```yaml
-  verifier:
-    # Shared signing key configuration used for OAuth metadata, OIDC, and OpenID4VP
-    key_config:
-      private_key_path: "/pki/signing_ec_private.pem"
-      chain_path: "/pki/signing_ec_chain.pem"
-  ```
-  
-  **Registry** (see `registry.token_status_lists` section in [config.yaml](config.yaml)):
-  ```yaml
-  registry:
-    token_status_lists:
-      key_config:
-        private_key_path: "/pki/signing_ec_private.pem"
-        chain_path: "/pki/signing_ec_chain.pem"
-  ```
-  
-  **APIGW** (see `apigw` section in [config.yaml](config.yaml)):
-  ```yaml
-  apigw:
-    registry_external_url: "http://registry.example.com:8080"  # New required field
-    key_config:
-      private_key_path: "/pki/signing_ec_private.pem"
-      chain_path: "/pki/signing_ec_chain.pem"
-  ```
-  
-  See complete examples in [config.yaml](config.yaml).
+Pull requests: 3
 
-## [0.3.2] - 2024-04-29
+- #967: chore: adopt central shared skills and make targets
+- #965: Masv/snyk/findings
+- #964: docs: add AGENTS.md repo map and make mcp-status
 
-### Change
+Closed issues: 1
 
-- Remove eduSeal/Ladok pdf signing service, new repo: https://github.com/SUNET/eduseal
+- #966: Adopt central: shared skills and make targets
 
-## [0.3.1] - 2024-04-24
+## v0.8.3 - 2026-11-27
 
-## Changed
+Participants: Magnus Svensson (masv3971), Leif Johansson (leifj), Frédéric Nieto (Wicpar)
 
-- Change iso3166-1-alpha-3 to iso3166-1-alpha-2
+Pull requests: 8
 
-## [0.3.0] - 2024-04-22
+- #957: feat(release): write a changelog section on make release
+- #956: ci: fail PRs that modify CHANGELOG.md
+- #903: fix(apigw): refuse null entries in bulk requests
+- #882: test(model): the notification endpoint is derived when unconfigured
+- #935: feat(verifier): a static client's id and secret can come from the environment
+- #829: fix(cache): a resumed issuer_state replaces both copies of the query
+- #954: chore(skills): install sync-skills in make vscode and sync skills to …
+- #953: Update deps.
 
-### Added
+Closed issues: 2
 
-- Add sd-jwt PDA1 and EHIC creation in Issuer #43
-- add Tracing #21
-- Add TLS to http server #25
-- Add async communication to surrounding system
-- Add Swagger endpoint
+- #929: verifier: inject static client secrets from the environment (client_secret_env)
+- #940: v0.8.0: importing pkg/openid4vp requires the cgo zk-cred-bbs library (pkg/bbs has no build tag)
 
-### Changed
-
-- Fixed API version 2.4 #39
-- Got rid of haproxy
-
-### Fixed

@@ -6,6 +6,14 @@ A Go-based microservices backend for issuing and verifying digital credentials, 
 
 The platform implements the OpenID4VCI and OpenID4VP protocols to issue and verify credentials in SD-JWT VC, W3C Verifiable Credentials 2.0, and ISO/IEC 18013-5 mdoc formats.
 
+## About this repository
+
+`sirosfoundation/vc` is SIROS Foundation's fork of [SUNET/vc](https://github.com/SUNET/vc), and it is the staging area between the two projects. Work destined for upstream is prepared and tested here against upstream's own import paths, and upstream commits are cherry-picked here for evaluation.
+
+The SIROS product line lives in [`sirosfoundation/siros-vc`](https://github.com/sirosfoundation/siros-vc), a standalone repository with its own release line. Issues and pull requests for the SIROS line belong there; issues and pull requests for the upstream project belong on [SUNET/vc](https://github.com/SUNET/vc).
+
+Branches for upstream pull requests are cut from `SUNET/vc`'s `main`.
+
 ## Quick Start
 
 ```bash
@@ -199,6 +207,82 @@ determined by `auth_method` in the credential configuration.
 - OpenTelemetry distributed tracing
 - Static Linux/amd64 binaries for containerized deployment
 
+## Verifier Dynamic Client Registration Authorization
+
+The verifier exposes OAuth 2.0 Dynamic Client Registration at `POST /register`.
+You can protect this endpoint with an initial access token policy.
+
+Supported modes:
+
+- `open` (default): registration is open (rate-limited)
+- `static`: requires a fixed bearer token loaded from local file
+- `jwt`: requires a signed JWT bearer token validated with configured `issuer`, `audience`, and `jwks_uri`
+
+`jwks_uri` and `issuer` must be `https`. The key set is the trust root for
+every token accepted in `jwt` mode, so over plaintext anyone on the network
+path can substitute the keys and mint a token the verifier accepts. Private
+and loopback addresses are allowed, so an in-cluster issuer works, as long as
+it is reached over TLS.
+
+A request carrying no bearer credentials is answered with `401`, a bare
+`WWW-Authenticate: Bearer` challenge and an empty body (RFC 6750 section 3: no
+error code "or other error information", since none was presented). An
+`Authorization` header that does use the Bearer scheme but cannot be parsed —
+including one whose token falls outside RFC 6750's `b64token` syntax, such as
+`Bearer abc def` — is `400 invalid_request`; a token that was checked and
+rejected is `401 invalid_token`.
+
+If the key set itself cannot be retrieved, the answer is `503
+temporarily_unavailable` rather than `401`: no verdict on the token was
+reached, so reporting it as a bad credential would send a caller off to mint a
+new one and file a local outage as ordinary auth noise. "Cannot be retrieved"
+covers a `200` that carries nothing usable as well as a refused connection or
+an error status — a body that is not a JSON key set, `{"keys":[]}`, and a key
+set holding only keys this verifier cannot use all leave it with nothing to
+judge a token against. "Cannot use" is decided by PARSING each key with the
+same library the verifier loads them with, not by reading its `kty` and `alg`:
+an RSA entry with no `n` or `e` looks usable and is not.
+
+`allowed_signing_algs` is asymmetric-only, enforced at startup. The key set
+behind `jwks_uri` is published, so configuring `HS256` and serving an `oct`
+key would hand the signing secret to everyone who can fetch it; `none` is the
+same hole with no key at all. Unrecognised algorithms are refused rather than
+forwarded, and a fetched key set is judged the same way — an `oct` key, or one
+whose `alg` is symmetric, does not count towards "a key set arrived".
+
+In `static` mode the token file must hold a single `b64token` on one line
+(letters, digits, and `-` `.` `_` `~` `+` `/`, with optional trailing `=`).
+Anything else is refused at startup, since no `Authorization` header could ever
+carry it.
+
+Example (`config.yaml`):
+
+```yaml
+verifier:
+  outbound:
+    oidc_provider:
+      dynamic_registration_auth:
+        mode: "static"
+        static_bearer_token_file: "/run/secrets/verifier_dcr_initial_access_token"
+```
+
+```yaml
+verifier:
+  outbound:
+    oidc_provider:
+      dynamic_registration_auth:
+        mode: "jwt"
+        jwt:
+          jwks_uri: "https://auth.example.com/.well-known/jwks.json"
+          issuer: "https://auth.example.com"
+          audience: "vc-verifier-register"
+          allowed_signing_algs: ["RS256", "ES256"]
+          # Omit for the 60s default; set 0 to turn the tolerance off.
+          clock_skew_seconds: 60
+```
+
+Note: `introspection` is reserved for future implementation and is not enabled yet.
+
 ## Docker release version
 
 `latest` tracks the latest tag available and is built from branch `main`.
@@ -220,21 +304,41 @@ determined by `auth_method` in the credential configuration.
 | registry         | `make build-registry`         | Registry                    |
 | vc20-test-server | `make build-vc20-test-server` | W3C VC 2.0 test server      |
 
-All standard builds produce static binaries (`CGO_ENABLED=0`) for `linux/amd64`. Output goes to `./bin/`.
+All standard builds link cgo native dependencies (`CGO_ENABLED=1`,
+`netgo,osusergo`) for the host `GOOS`/`GOARCH` (Linux is assumed;
+override `BUILD_OS`/`BUILD_ARCH` only for the pure-Go developer tools,
+since local cgo builds refuse a host/target mismatch). Output goes to
+`./bin/`. The Docker builds under `dockerfiles/worker` produce
+dynamically linked `linux/amd64` and `linux/arm64` images
+(distroless/cc-debian12 supplies glibc + libstdc++6).
 
-### Build tags
+### Native features
 
-Optional features are enabled via Go build tags. The following tags are available:
+Every service is compiled with the following native code paths **always
+present**. Which of them actually fires is decided by the deployment's
+runtime configuration; there is no compile-time opt-in flag.
 
-| Tag           | Description                    | Affected service(s) | CGO         | Make target                   |
-| ------------- | ------------------------------ | ------------------- | ----------- | ----------------------------- |
-| `saml`        | SAML IdP support               | apigw               | static      | `make build-apigw-saml`       |
-| `oidcrp`      | OpenID Connect Relying Party   | apigw               | static      | `make build-apigw-oidcrp`     |
-| `saml,oidcrp` | All optional apigw features    | apigw               | static      | `make build-apigw-all`        |
-| `pkcs11`      | PKCS#11 HSM signing            | issuer              | **dynamic** | `make build-issuer-hsm`       |
-| `vc20`        | W3C Verifiable Credentials 2.0 | vc20-test-server    | static      | `make build-vc20-test-server` |
+| Feature                          | Native lib (staged under `third_party/`)              | Activated by (config)                                     | Services that can activate it                             |
+| -------------------------------- | ----------------------------------------------------- | --------------------------------------------------------- | --------------------------------------------------------- |
+| Blind BBS issuance (`bbsnative`) | `zk-cred-bbs` — `make bbs-native-lib`                 | `issuer.bbs` block                                        | issuer                                                    |
+| PKCS#11 HSM signing (`pkcs11`)   | `pkg/pki` cgo bindings (`github.com/miekg/pkcs11`, vendored) — dynamically loads the configured HSM module at runtime | a `pkcs11` object in a signer key config                  | any worker that loads a signing key                       |
+| Native ZK/PPID (`zknative`)      | `zk-cred-longfellow` + `zk-cred-vega`                 | `zk_verifier` block                                       | verifier (Longfellow linked in; Vega runs in a subprocess) |
 
-> **Note:** The `pkcs11` tag requires CGO (`CGO_ENABLED=1`) and produces a dynamically linked binary.
+> **Build prerequisites.** Every worker's build fetches and stages
+> `zk-cred-bbs` because `pkg/openid4vci` links `pkg/bbs` transitively.
+> The verifier additionally fetches and stages `zk-cred-longfellow` and
+> `zk-cred-vega`. The Dockerfile does this inside the builder stage
+> (Rust + cmake preinstalled), so a bare `docker build` needs nothing
+> from the host. Local `make build-*` (and `make build-verifier-zknative`
+> / `make build-zkvegaverifyworker`) auto-stage on first run — call
+> `make bbs-native-lib` / `make zk-native-lib` / `make zk-native-lib-vega`
+> explicitly only to force a re-fetch after bumping the ref in the
+> Makefile.
+
+> **Multi-arch releases.** `.github/workflows/docker-build-push.yml`
+> builds each arch on its own native runner (`ubuntu-latest` for amd64,
+> `ubuntu-24.04-arm` for arm64) and then joins the two into a manifest
+> list. No cross toolchain, no QEMU for the Rust/C++ compilations.
 
 ### Docker
 
@@ -244,18 +348,144 @@ For convenience all services can be built inside a Docker container.
 | -------------------------------- | ------------------------------------------- |
 | `make docker-build`              | Build all Docker images                     |
 | `make docker-build-<service>`    | Build a specific service image              |
-| `make docker-build-apigw-saml`   | apigw image with SAML support               |
-| `make docker-build-apigw-oidcrp` | apigw image with OIDC RP support            |
-| `make docker-build-apigw-all`    | apigw image with all features               |
-| `make docker-build-issuer-hsm`   | issuer image with PKCS#11 HSM support       |
 | `make docker-push`               | Push all standard images to registry        |
-| `make docker-push-apigw-saml`    | Push apigw SAML image                       |
-| `make docker-push-apigw-oidcrp`  | Push apigw OIDC RP image                    |
-| `make docker-push-apigw-all`     | Push apigw all-features image               |
-| `make docker-push-issuer-hsm`    | Push issuer HSM image                       |
 | `make docker-tag`                | Tag all images                              |
 
 Set the image version with `VERSION=x.x.x` (default: `latest`).
+
+### Native ZK/PPID proof verification
+
+vc-verifier can verify "mso_mdoc_zk" presentations natively for **two**
+independent ZK systems, both always compiled in via the `zknative` build
+tag. The Docker `runtime-verifier` stage ships them; the plain `runtime`
+stage (used by every other worker) does not. Activation at runtime is
+gated by the `zk_verifier` config block.
+
+- **Longfellow** - zero-knowledge proof-of-possession with an optional
+  pairwise pseudonym, via a cgo binding to
+  [zk-cred-longfellow](https://github.com/sirosfoundation/zk-cred-longfellow)'s
+  plain C-ABI Go verifier build, linked directly into the main verifier
+  process (`pkg/mdoc/zknative`).
+- **Vega** - a second, general-purpose ZK circuit backend
+  ([zk-cred-vega](https://github.com/sirosfoundation/zk-cred-vega)),
+  currently only publishing an mdoc circuit but designed for a wider
+  range of provable statements over time. Unlike Longfellow, Vega's cgo
+  binding (`pkg/mdoc/zknative_vega`) is **never linked into the main
+  verifier process** - it's linked only into a small standalone
+  `cmd/zkvegaverifyworker` subprocess binary, which the verifier execs
+  per-call over stdin/stdout. This isolates the actual cgo call touching
+  attacker-controlled proof bytes: a memory-safety fault in the native
+  library takes down one worker process, not the verifier serving other
+  in-flight requests. See `pkg/mdoc/zkvegaworker`'s package doc for the
+  wire protocol and `docs/ZK_VEGA_DIGESTID_WIRE_EXTENSION.md` for a real
+  wire-format addition Vega's verification needed (flagged there, not yet
+  raised with multipaz upstream).
+- **nym_auth** - the pseudonym circuits, a *second* C ABI of the same
+  zk-cred-longfellow build (`include/zk_cred_longfellow_nymauth.h`,
+  bound in `pkg/nymauth/verifier/zknative`). `make zk-native-lib` stages
+  both headers and requires both: a stage carrying only the mdoc header
+  is refused rather than silently building without pseudonym support.
+  The request a proof is checked against - and the rule that none of it
+  may come from the holder's response - lives in
+  `pkg/nymauth/verifier`, which builds without cgo; only the proof check
+  itself is behind the tag.
+
+  `ZK_CRED_LONGFELLOW_REF` is pinned to a commit of that crate's
+  `feat/nymauth-prove` branch, because the nym_auth C ABI is not on its
+  `main` yet. Move the pin to a `main` SHA once that branch lands.
+
+Setup:
+
+```sh
+# 1. Clone + build both crates' `go-cabi` targets, staging the resulting
+#    shared libraries + headers under third_party/ (gitignored - never
+#    committed). Override ZK_CRED_LONGFELLOW_REPO/_REF or
+#    ZK_CRED_VEGA_REPO/_REF to build a fork or pin a specific tag, branch,
+#    OR commit SHA - each target fetches whichever ref is given directly
+#    (`git fetch --depth 1 origin $(REF)`), which works for all three ref
+#    types.
+make zk-native-lib        # Longfellow
+make zk-native-lib-vega   # Vega
+
+# 2. Build the verifier (links Longfellow only - see above for why Vega
+#    doesn't need to be here) and, separately, the Vega worker subprocess.
+make build-verifier-zknative
+make build-zkvegaverifyworker
+
+# 3. Run the verifier. Both shared libraries need to be on the loader
+#    path - the verifier binary links Longfellow, and it execs
+#    zkvegaverifyworker, which links Vega and inherits this environment.
+#    The worker's binary also needs to be on PATH (or point
+#    ZkVerifierConfig.VegaWorkerPath at it directly).
+LD_LIBRARY_PATH=$(pwd)/third_party/zk-cred-longfellow/lib:$(pwd)/third_party/zk-cred-vega/lib \
+  PATH=$(pwd)/bin:$PATH \
+  ./bin/vc_verifier-zknative
+
+# ...or run the zknative-tagged tests directly (pkg/mdoc for both ZK
+# systems, pkg/nymauth for the pseudonym circuits; make test-zknative
+# sets the loader path for both libraries itself):
+make test-zknative
+```
+
+Configuration: the circuit catalog service vc-verifier fetches circuits
+from is configurable via `verifier.zk_circuits.sources` in YAML config
+(defaults to the live `https://zk-circuits.fly.dev` service if unset) -
+see `docs/CONFIGURATION.md`'s `zk_circuits` section. This applies to both
+systems; Vega additionally resolves a verifier-key catalog entry from the
+wallet-declared prover-key entry via the manifest (see
+`getOrLoadVegaVerifierKey`'s doc comment in `pkg/mdoc/zk_native_cgo_vega.go`).
+
+Vega verifier keys (~100MB decompressed, one per circuit revision) are kept
+as FILES in a process-private directory and handed to the worker by path,
+not inline: sending one as base64 inside the request JSON cost ~133MB of
+encode, pipe and decode on every single verification, cache hit or miss.
+The store is warmed at startup, in the background, from the catalog's
+currently-active circuits. That is best-effort: the server is ready before
+the warm-up finishes, so a presentation in that window still joins or
+starts a load. What it removes is the steady-state case - an instance that
+has been up a minute already holds every active circuit, instead of one
+holder per instance per rollout paying for the download at the end of
+their presentation. Both are configurable under `verifier.zk_key_cache` (`dir`,
+`max_bytes`, `prewarm`); see `docs/CONFIGURATION.md`.
+
+The ISSUER consults the same catalog, for a different reason. An mdoc
+schema that declares which proof systems its credentials are meant for -
+`"zk_systems": ["vega-mc"]` in the MDDL document - has its
+`IssuerSignedItem` salt length resolved from those circuits' published
+`params.saltBytes` rather than hand-copied into the schema as
+`zk_salt_bytes`. That number is a property of the circuit build, and a
+hand-copied one cannot notice a new circuit revision changing it: the
+mismatch that prompted this failed Vega verification on every claim of
+every presentation, from a credential that looked perfectly well-formed.
+Configure the sources under `issuer.zk_circuits`; `zk_salt_bytes` remains
+as an explicit pin for a deployment the catalog cannot serve, and the
+issuer logs when a pin and the catalog disagree. Unlike the verifier, the
+issuer runs no ZK code and downloads no circuit artifacts - only the
+few-KB descriptors.
+
+A `zk_circuits` source may also be a `file:///path` URL naming a VENDORED
+mirror: a directory laid out exactly like the service, written by
+
+```sh
+make build-vendor-zk-circuits
+./bin/vendor_zk_circuits -out /etc/vc/zk-circuits -system vega-mc          # verifier: with artifacts
+./bin/vendor_zk_circuits -out /etc/vc/zk-circuits -metadata-only           # issuer: descriptors only
+```
+
+Artifact hashes are verified against their descriptors on the way in and
+again on every read, so a corrupted or swapped artifact is caught against
+its descriptor. The hash lives in the same mirror as the bytes, though, so
+this authenticates the artifact to its descriptor, not the mirror to the
+catalog: anyone who can rewrite the tree can replace an artifact and its
+recorded hash together. Vendoring pins bytes only as far as the descriptor
+and the mirror filesystem are themselves trusted.
+
+See `docs/ZK_PPID_VERIFICATION_PLAN.md` for the full Longfellow design
+writeup: what this verifies, the confirmed
+`verifier_context`/pseudonym-derivation wire formula, and exactly what's
+still out of scope (the W3C Digital Credentials API and older OpenID4VP
+session-transcript variants - both apply to Vega too, which has no
+pseudonym concept of its own yet either).
 
 ## Start, Stop & Restart
 
@@ -272,11 +502,10 @@ Set the image version with `VERSION=x.x.x` (default: `latest`).
 | Command              | Description                                                   |
 | -------------------- | ------------------------------------------------------------- |
 | `make test`          | Run all service tests                                         |
-| `make test-saml`     | Test with `saml` build tag                                    |
-| `make test-oidcrp`   | Test with `oidcrp` build tag                                  |
-| `make test-vc20`     | Test with `vc20` build tag                                    |
+| `make test-bbsnative`| Test the `pkg/bbs` native cgo path (requires `make bbs-native-lib`) |
 | `make test-pkcs11`   | Test with `pkcs11` build tag (requires `make test-env`)       |
-| `make test-all-tags` | Test with all build tags                                      |
+| `make test-apigw-integration` | Test `internal/apigw/integration` and `internal/apigw/httpserver` with `integration` build tag (mocks only) |
+| `make test-zknative` | Test with `zknative` build tag (requires `make zk-native-lib zk-native-lib-vega`) |
 | `make test-env`      | Install test dependencies (softhsm2, opensc)                  |
 
 ## Development Tools

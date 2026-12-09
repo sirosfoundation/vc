@@ -1,9 +1,9 @@
 package jsonschema
 
 import (
+	"fmt"
 	"reflect"
 	"slices"
-	"strings"
 )
 
 // Validate checks if the given instance conforms to the schema.
@@ -33,25 +33,61 @@ func (s *Schema) ValidateJSON(data []byte) *EvaluationResult {
 		return result
 	}
 
-	dynamicScope := NewDynamicScope()
-	result, _, _ := s.evaluate(parsed, dynamicScope)
-	return result
+	return s.validate(parsed)
 }
 
 // ValidateStruct validates Go struct data directly using reflection.
 // This method uses cached reflection data for optimal performance.
 func (s *Schema) ValidateStruct(instance any) *EvaluationResult {
-	dynamicScope := NewDynamicScope()
-	result, _, _ := s.evaluate(instance, dynamicScope)
-	return result
+	return s.validate(instance)
 }
 
 // ValidateMap validates map[string]any data directly.
 // This method provides optimal performance for pre-parsed JSON data.
 func (s *Schema) ValidateMap(data map[string]any) *EvaluationResult {
+	return s.validate(data)
+}
+
+func (s *Schema) validate(instance any) *EvaluationResult {
+	if !s.compiled {
+		if err := s.checkReferenceReadiness(make(map[*Schema]bool)); err != nil {
+			return NewEvaluationResult(s).AddError(err)
+		}
+	}
 	dynamicScope := NewDynamicScope()
-	result, _, _ := s.evaluate(data, dynamicScope)
+	result, _, _ := s.evaluate(instance, dynamicScope)
 	return result
+}
+
+// Check uncompiled caller-owned graphs before evaluating any applicator. An
+// unresolved schema must not become valid through not or an unused branch.
+func (s *Schema) checkReferenceReadiness(visited map[*Schema]bool) *EvaluationError {
+	if s == nil || s.compiled || visited[s] {
+		return nil
+	}
+	visited[s] = true
+	for _, ref := range []struct {
+		keyword string
+		value   string
+		target  *Schema
+	}{
+		{"$ref", s.Ref, s.ResolvedRef},
+		{"$dynamicRef", s.DynamicRef, s.ResolvedDynamicRef},
+	} {
+		if ref.value != "" && ref.target == nil {
+			return NewEvaluationError(ref.keyword, "unresolved_reference", "Unresolved schema reference '{ref}'", map[string]any{"ref": ref.value})
+		}
+		if err := ref.target.checkReferenceReadiness(visited); err != nil {
+			return err
+		}
+	}
+	var err *EvaluationError
+	s.forEachChild(func(child *Schema) {
+		if err == nil {
+			err = child.checkReferenceReadiness(visited)
+		}
+	})
+	return err
 }
 
 // processJSONBytes handles []byte input with smart JSON parsing
@@ -74,7 +110,7 @@ func (s *Schema) processJSONBytes(jsonBytes []byte) (any, error) {
 func (s *Schema) evaluate(instance any, dynamicScope *DynamicScope) (*EvaluationResult, map[string]bool, map[int]bool) {
 	instance = s.preprocessByteInput(instance)
 
-	if dynamicScope.Contains(s) && s.isProblematicCircularReference(dynamicScope) {
+	if dynamicScope.ContainsEvaluation(s, instance) {
 		result := NewEvaluationResult(s)
 		evaluatedProps := make(map[string]bool)
 		evaluatedItems := make(map[int]bool)
@@ -82,7 +118,7 @@ func (s *Schema) evaluate(instance any, dynamicScope *DynamicScope) (*Evaluation
 		return result, evaluatedProps, evaluatedItems
 	}
 
-	dynamicScope.Push(s)
+	dynamicScope.Push(s, instance)
 	defer dynamicScope.Pop()
 
 	result := NewEvaluationResult(s)
@@ -96,11 +132,10 @@ func (s *Schema) evaluate(instance any, dynamicScope *DynamicScope) (*Evaluation
 		return result, evaluatedProps, evaluatedItems
 	}
 
-	if s.PatternProperties != nil {
-		s.compilePatterns()
-	}
-
 	s.processReferences(instance, dynamicScope, result, evaluatedProps, evaluatedItems)
+	if s.Ref != "" && s.Dialect().refIgnoresSiblings() {
+		return result, evaluatedProps, evaluatedItems
+	}
 
 	s.processValidationKeywords(instance, dynamicScope, result, evaluatedProps, evaluatedItems)
 
@@ -176,7 +211,9 @@ func (s *Schema) processDynamicRef(instance any, dynamicScope *DynamicScope, res
 // processValidationKeywords handles all validation keywords
 func (s *Schema) processValidationKeywords(instance any, dynamicScope *DynamicScope, result *EvaluationResult, evaluatedProps map[string]bool, evaluatedItems map[int]bool) {
 	// Basic type validation
-	s.processBasicValidation(instance, result)
+	if !s.disableValidation {
+		s.processBasicValidation(instance, result)
+	}
 
 	// Logical operations
 	s.processLogicalOperations(instance, dynamicScope, result, evaluatedProps, evaluatedItems)
@@ -194,15 +231,17 @@ func (s *Schema) processValidationKeywords(instance any, dynamicScope *DynamicSc
 // processBasicValidationWithoutRefs handles basic validation without following references (for circular reference cases)
 func (s *Schema) processBasicValidationWithoutRefs(instance any, result *EvaluationResult, evaluatedProps map[string]bool, evaluatedItems map[int]bool) {
 	// Process basic validation that doesn't involve references
-	s.processBasicValidation(instance, result)
+	if !s.disableValidation {
+		s.processBasicValidation(instance, result)
+	}
 
 	// Process type-specific validation but without following schema references
-	if s.hasNumericValidation() {
+	if !s.disableValidation && s.hasNumericValidation() {
 		errors := evaluateNumeric(s, instance)
 		s.addErrors(result, errors)
 	}
 
-	if s.hasStringValidation() {
+	if !s.disableValidation && s.hasStringValidation() {
 		errors := evaluateString(s, instance)
 		s.addErrors(result, errors)
 	}
@@ -290,13 +329,13 @@ func (s *Schema) processTypeSpecificValidation(instance any, dynamicScope *Dynam
 	}
 
 	// Numeric validation
-	if s.hasNumericValidation() {
+	if !s.disableValidation && s.hasNumericValidation() {
 		errors := evaluateNumeric(s, instance)
 		s.addErrors(result, errors)
 	}
 
 	// String validation
-	if s.hasStringValidation() {
+	if !s.disableValidation && s.hasStringValidation() {
 		errors := evaluateString(s, instance)
 		s.addErrors(result, errors)
 	}
@@ -487,7 +526,9 @@ func evaluateObjectMap(schema *Schema, object map[string]any, evaluatedProps map
 		appendEvaluation(evaluatePropertyNames(schema, object, evaluatedProps, evaluatedItems, dynamicScope))
 	}
 
-	errors = append(errors, validateObjectConstraints(schema, object)...)
+	if !schema.disableValidation {
+		errors = append(errors, validateObjectConstraints(schema, object)...)
+	}
 
 	return results, errors
 }
@@ -639,8 +680,9 @@ func evaluateArray(schema *Schema, data any, evaluatedProps map[string]bool, eva
 		}
 	}
 
-	// Array constraint validation
-	errors = append(errors, validateArrayConstraints(schema, items)...)
+	if !schema.disableValidation {
+		errors = append(errors, validateArrayConstraints(schema, items)...)
+	}
 
 	return results, errors
 }
@@ -672,17 +714,26 @@ func validateArrayConstraints(schema *Schema, items []any) []*EvaluationError {
 
 // DynamicScope struct defines a stack specifically for handling Schema types.
 type DynamicScope struct {
-	schemas []*Schema // Slice storing pointers to Schema
+	schemas      []*Schema // Slice storing pointers to Schema
+	instanceKeys []evaluationInstanceKey
 }
 
 // NewDynamicScope creates and returns a new empty DynamicScope.
 func NewDynamicScope() *DynamicScope {
-	return &DynamicScope{schemas: make([]*Schema, 0)}
+	return &DynamicScope{
+		schemas:      make([]*Schema, 0),
+		instanceKeys: make([]evaluationInstanceKey, 0),
+	}
 }
 
 // Push adds a Schema to the dynamic scope.
-func (ds *DynamicScope) Push(schema *Schema) {
+func (ds *DynamicScope) Push(schema *Schema, instance ...any) {
 	ds.schemas = append(ds.schemas, schema)
+	if len(instance) > 0 {
+		ds.instanceKeys = append(ds.instanceKeys, newEvaluationInstanceKey(instance[0]))
+		return
+	}
+	ds.instanceKeys = append(ds.instanceKeys, evaluationInstanceKey{})
 }
 
 // Pop removes and returns the top Schema from the dynamic scope.
@@ -693,6 +744,7 @@ func (ds *DynamicScope) Pop() *Schema {
 	lastIndex := len(ds.schemas) - 1
 	schema := ds.schemas[lastIndex]
 	ds.schemas = ds.schemas[:lastIndex]
+	ds.instanceKeys = ds.instanceKeys[:lastIndex]
 	return schema
 }
 
@@ -729,6 +781,47 @@ func (ds *DynamicScope) LookupDynamicAnchor(anchor string) *Schema {
 // Contains checks if a schema is already in the dynamic scope (circular reference detection).
 func (ds *DynamicScope) Contains(schema *Schema) bool {
 	return slices.Contains(ds.schemas, schema)
+}
+
+// ContainsEvaluation reports whether the exact schema is already being applied
+// to the same instance value. Recursive schemas are valid over finite JSON
+// trees; only the same schema/data pair needs a cycle break.
+func (ds *DynamicScope) ContainsEvaluation(schema *Schema, instance any) bool {
+	key := newEvaluationInstanceKey(instance)
+	for i, activeSchema := range ds.schemas {
+		if activeSchema == schema && ds.instanceKeys[i] == key {
+			return true
+		}
+	}
+	return false
+}
+
+type evaluationInstanceKey struct {
+	typeName string
+	kind     reflect.Kind
+	pointer  uintptr
+	value    string
+}
+
+func newEvaluationInstanceKey(instance any) evaluationInstanceKey {
+	if instance == nil {
+		return evaluationInstanceKey{value: "<nil>"}
+	}
+
+	rv := reflect.ValueOf(instance)
+	key := evaluationInstanceKey{
+		typeName: rv.Type().String(),
+		kind:     rv.Kind(),
+	}
+
+	switch rv.Kind() {
+	case reflect.Chan, reflect.Func, reflect.Map, reflect.Pointer, reflect.Slice, reflect.UnsafePointer:
+		key.pointer = rv.Pointer()
+	default:
+		key.value = fmt.Sprintf("%#v", instance)
+	}
+
+	return key
 }
 
 func convertToByteSlice(v any) ([]byte, bool) {
@@ -773,7 +866,9 @@ func (s *Schema) processObjectValidationWithoutRefs(instance any, result *Evalua
 	}
 
 	errors := validateObjectConstraints(s, objectMap)
-	s.addErrors(result, errors)
+	if !s.disableValidation {
+		s.addErrors(result, errors)
+	}
 	s.handleAdditionalPropertiesForCircular(objectMap, result, evaluatedProps)
 }
 
@@ -797,7 +892,9 @@ func (s *Schema) processArrayValidationWithoutRefs(instance any, result *Evaluat
 	}
 
 	errors := validateArrayConstraints(s, items)
-	s.addErrors(result, errors)
+	if !s.disableValidation {
+		s.addErrors(result, errors)
+	}
 
 	for i := range items {
 		evaluatedItems[i] = true
@@ -830,55 +927,4 @@ func (s *Schema) checkAdditionalPropertiesForCircular(object map[string]any, res
 	for key := range object {
 		evaluatedProps[key] = true
 	}
-}
-
-// isProblematicCircularReference determines if this circular reference would cause infinite recursion
-func (s *Schema) isProblematicCircularReference(scope *DynamicScope) bool {
-	depth := 0
-	for _, schema := range scope.schemas {
-		if schema == s {
-			depth++
-		}
-	}
-
-	// For metaschema validation (remote references), be very permissive
-	if s.ID != "" && strings.Contains(s.ID, "json-schema.org") {
-		return depth > 5
-	}
-
-	// For schemas that are clearly self-referential by design, allow more depth
-	if s.hasSelfReferentialPattern() {
-		return depth > 10
-	}
-
-	// For other cases, use a moderate threshold
-	return depth > 3
-}
-
-// hasSelfReferentialPattern checks if schema has patterns designed for self-reference
-func (s *Schema) hasSelfReferentialPattern() bool {
-	// Schema has a property that references itself
-	if s.Properties != nil {
-		for _, prop := range *s.Properties {
-			if prop.Ref == "#" {
-				return true
-			}
-		}
-	}
-
-	// Schema has array items that reference itself
-	if s.Items != nil && s.Items.Ref == "#" {
-		return true
-	}
-
-	// Schema has definitions that might create recursive patterns
-	if s.Defs != nil {
-		for _, def := range s.Defs {
-			if def.Ref == "#" {
-				return true
-			}
-		}
-	}
-
-	return false
 }

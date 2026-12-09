@@ -4,6 +4,8 @@ package apiv1
 //	@version		1.0
 //	@description	OIDC and OpenID4VP verifier endpoints.
 
+// swaggerOIDCDiscovery carries the OpenAPI annotations for GET /.well-known/openid-configuration.
+//
 //	@Summary		OpenID Provider metadata
 //	@Description	Returns OpenID Connect discovery metadata for relying parties.
 //	@Tags			oidc
@@ -12,6 +14,8 @@ package apiv1
 //	@Router			/.well-known/openid-configuration [get]
 func swaggerOIDCDiscovery() {}
 
+// swaggerOAuthMetadata carries the OpenAPI annotations for GET /.well-known/oauth-authorization-server.
+//
 //	@Summary		OAuth authorization server metadata
 //	@Description	Returns OAuth authorization server metadata.
 //	@Tags			oidc
@@ -20,6 +24,8 @@ func swaggerOIDCDiscovery() {}
 //	@Router			/.well-known/oauth-authorization-server [get]
 func swaggerOAuthMetadata() {}
 
+// swaggerJWKS carries the OpenAPI annotations for GET /jwks.
+//
 //	@Summary		JWKS
 //	@Description	Returns the JSON Web Key Set used by verifier tokens.
 //	@Tags			oidc
@@ -28,15 +34,19 @@ func swaggerOAuthMetadata() {}
 //	@Router			/jwks [get]
 func swaggerJWKS() {}
 
+// swaggerAuthorize carries the OpenAPI annotations for GET /authorize.
+//
 //	@Summary		Authorize
 //	@Description	Starts OIDC authorization flow.
 //	@Tags			oidc
 //	@Produce		html
 //	@Param			request	query		AuthorizeRequest	true	"Authorization request"
-//	@Success		200		{string}	string			"Authorization page"
+//	@Success		200		{string}	string				"Authorization page"
 //	@Router			/authorize [get]
 func swaggerAuthorize() {}
 
+// swaggerToken carries the OpenAPI annotations for POST /token.
+//
 //	@Summary		Token
 //	@Description	Exchanges authorization code for tokens.
 //	@Tags			oidc
@@ -47,6 +57,8 @@ func swaggerAuthorize() {}
 //	@Router			/token [post]
 func swaggerToken() {}
 
+// swaggerUserInfo carries the OpenAPI annotations for GET /userinfo.
+//
 //	@Summary		UserInfo
 //	@Description	Returns claims for a valid access token.
 //	@Tags			oidc
@@ -56,6 +68,8 @@ func swaggerToken() {}
 //	@Router			/userinfo [get]
 func swaggerUserInfo() {}
 
+// swaggerRegisterClient carries the OpenAPI annotations for POST /register.
+//
 //	@Summary		Register client
 //	@Description	Registers a new OAuth/OIDC client.
 //	@Tags			client-registration
@@ -66,6 +80,8 @@ func swaggerUserInfo() {}
 //	@Router			/register [post]
 func swaggerRegisterClient() {}
 
+// swaggerGetClientConfiguration carries the OpenAPI annotations for GET /register/{client_id}.
+//
 //	@Summary		Get client configuration
 //	@Description	Returns registered client metadata.
 //	@Tags			client-registration
@@ -75,17 +91,21 @@ func swaggerRegisterClient() {}
 //	@Router			/register/{client_id} [get]
 func swaggerGetClientConfiguration() {}
 
+// swaggerUpdateClient carries the OpenAPI annotations for PUT /register/{client_id}.
+//
 //	@Summary		Update client configuration
 //	@Description	Updates registered client metadata.
 //	@Tags			client-registration
 //	@Accept			json
 //	@Produce		json
-//	@Param			client_id	path		string					true	"Client ID"
-//	@Param			request		body		UpdateClientRequest		true	"Updated client metadata"
+//	@Param			client_id	path		string				true	"Client ID"
+//	@Param			request		body		UpdateClientRequest	true	"Updated client metadata"
 //	@Success		200			{object}	ClientRegistrationResponse
 //	@Router			/register/{client_id} [put]
 func swaggerUpdateClient() {}
 
+// swaggerDeleteClient carries the OpenAPI annotations for DELETE /register/{client_id}.
+//
 //	@Summary		Delete client configuration
 //	@Description	Deletes a registered client.
 //	@Tags			client-registration
@@ -94,6 +114,8 @@ func swaggerUpdateClient() {}
 //	@Router			/register/{client_id} [delete]
 func swaggerDeleteClient() {}
 
+// swaggerOIDCRequestObject carries the OpenAPI annotations for GET /verification/request-object/{session_id}.
+//
 //	@Summary		Get OpenID4VP request object
 //	@Description	Returns the signed request object for a verification session.
 //	@Tags			openid4vp
@@ -103,6 +125,8 @@ func swaggerDeleteClient() {}
 //	@Router			/verification/request-object/{session_id} [get]
 func swaggerOIDCRequestObject() {}
 
+// swaggerOIDCDirectPost carries the OpenAPI annotations for POST /verification/oidc-direct_post.
+//
 //	@Summary		OpenID4VP direct_post
 //	@Description	Receives verifiable presentation from wallet.
 //	@Tags			openid4vp
@@ -113,6 +137,8 @@ func swaggerOIDCRequestObject() {}
 //	@Router			/verification/oidc-direct_post [post]
 func swaggerOIDCDirectPost() {}
 
+// swaggerOIDCCallback carries the OpenAPI annotations for GET /verification/oidc-callback.
+//
 //	@Summary		OpenID4VP callback
 //	@Description	Processes callback and redirects back to RP.
 //	@Tags			openid4vp
@@ -121,6 +147,8 @@ func swaggerOIDCDirectPost() {}
 //	@Router			/verification/oidc-callback [get]
 func swaggerOIDCCallback() {}
 
+// swaggerSessionPreference carries the OpenAPI annotations for POST /verification/session-preference.
+//
 //	@Summary		Update session preference
 //	@Description	Updates UI/session display preferences.
 //	@Tags			session
@@ -131,6 +159,8 @@ func swaggerOIDCCallback() {}
 //	@Router			/verification/session-preference [post]
 func swaggerSessionPreference() {}
 
+// swaggerCredentialDisplay carries the OpenAPI annotations for GET /verification/display/{session_id}.
+//
 //	@Summary		Credential display
 //	@Description	Returns credential display page for review.
 //	@Tags			session
@@ -140,6 +170,8 @@ func swaggerSessionPreference() {}
 //	@Router			/verification/display/{session_id} [get]
 func swaggerCredentialDisplay() {}
 
+// swaggerConfirmCredentialDisplay carries the OpenAPI annotations for POST /verification/confirm/{session_id}.
+//
 //	@Summary		Confirm credential display
 //	@Description	Confirms displayed credential and continues flow.
 //	@Tags			session
@@ -151,6 +183,8 @@ func swaggerCredentialDisplay() {}
 //	@Router			/verification/confirm/{session_id} [post]
 func swaggerConfirmCredentialDisplay() {}
 
+// swaggerQRCode carries the OpenAPI annotations for GET /qr/{session_id}.
+//
 //	@Summary		QR code
 //	@Description	Returns QR code image for verification session.
 //	@Tags			session
@@ -160,6 +194,8 @@ func swaggerConfirmCredentialDisplay() {}
 //	@Router			/qr/{session_id} [get]
 func swaggerQRCode() {}
 
+// swaggerPollSession carries the OpenAPI annotations for GET /poll/{session_id}.
+//
 //	@Summary		Poll session status
 //	@Description	Polls the current status of a verification session.
 //	@Tags			session

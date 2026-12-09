@@ -23,6 +23,28 @@ const (
 	MetadataTypeVCIIssuer = "vci-issuer"
 	// MetadataTypeOAuth2 identifies OAuth 2.0 Authorization Server Metadata (RFC 8414).
 	MetadataTypeOAuth2 = "oauth2-authorization-server"
+
+	// maxMetadataJSONBytes bounds the size of the metadata_json payload accepted
+	// by SignMetadata. This is an application-level guard, separate from the
+	// transport-level message-size limit both ends set to
+	// grpchelpers.MaxMessageBytes, so that an oversized payload gets a clear,
+	// specific InvalidArgument error here instead of a generic gRPC transport
+	// failure.
+	//
+	// A real deployment's Credential Issuer Metadata grows with the number of
+	// configured VCTM/MDDL scopes (each contributing a CredentialConfigurationsSupported
+	// entry with multi-language Display/ClaimDescription/ClaimDisplayProperties
+	// per claim, see pkg/openid4vci/issuer_metadata.go), and each entry now
+	// also inlines that type's display metadata, logos included. 2 MiB was not
+	// enough for that: an issuer offering nine types, three of them with
+	// registry-sourced artwork, published 2.19 MiB and could no longer sign its
+	// own metadata - it served it unsigned instead, which is a silent
+	// downgrade for every wallet that would have verified the signature.
+	//
+	// 8 MiB leaves room for that growth while staying under
+	// grpchelpers.MaxMessageBytes, so this check - not the transport's - is
+	// still the one that fires, with a specific error.
+	maxMetadataJSONBytes = 8 * 1024 * 1024
 )
 
 // signableMetadata is implemented by metadata structs that can be
@@ -50,7 +72,7 @@ func (c *Client) SignMetadata(ctx context.Context, req *apiv1_issuer.SignMetadat
 	if len(req.GetMetadataJson()) == 0 {
 		return nil, grpcstatus.Error(codes.InvalidArgument, "metadata_json is required")
 	}
-	if len(req.GetMetadataJson()) > 64*1024 {
+	if len(req.GetMetadataJson()) > maxMetadataJSONBytes {
 		return nil, grpcstatus.Error(codes.InvalidArgument, "metadata_json is too large")
 	}
 	if req.GetIss() != c.cfg.Issuer.IssuerURL {
@@ -116,12 +138,15 @@ func (c *Client) SignMetadata(ctx context.Context, req *apiv1_issuer.SignMetadat
 		"typ": jwtTyp,
 	}
 
-	// Include x5c certificate chain if the issuer has one configured
-	if len(c.signerChain) > 0 {
-		header["x5c"] = c.signerChain
+	// Include the x5c chain of whatever key is signing this. Under an ARF
+	// trust framework that is the access certificate (WRPAC), which is what
+	// lets a wallet establish who the issuer is - JWKS is self-asserted and
+	// establishes nothing on its own.
+	if len(c.metadataChain) > 0 {
+		header["x5c"] = c.metadataChain
 	}
 
-	signed, err := jose.MakeJWT(ctx, header, body, c.signer)
+	signed, err := jose.MakeJWT(ctx, header, body, c.metadataSigner)
 	if err != nil {
 		return nil, fmt.Errorf("failed to sign metadata: %w", err)
 	}

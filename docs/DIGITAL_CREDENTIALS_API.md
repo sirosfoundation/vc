@@ -24,7 +24,7 @@ The [W3C Digital Credentials API](https://wicg.github.io/digital-credentials/) i
          │ 1. Standard OIDC authorize           │
          │─────────────────────────────────────>│
          │                                      │
-         │ 2. Render authorize.html             │
+         │ 2. Render authorize_enhanced.html    │
          │<─────────────────────────────────────│
          │                                      │
     ┌────▼────────────────────────────────┐    │
@@ -68,7 +68,6 @@ Enable the W3C Digital Credentials API in your `config.yaml`:
 verifier:
   digital_credentials:
     enabled: true
-    use_jar: true
     preferred_formats:
       - "vc+sd-jwt"
       - "dc+sd-jwt"
@@ -83,7 +82,6 @@ verifier:
 | Option | Type | Default | Description |
 |--------|------|---------|-------------|
 | `enabled` | boolean | `false` | Enable W3C Digital Credentials API support |
-| `use_jar` | boolean | `false` | Use JWT Authorization Request (JAR) for security |
 | `preferred_formats` | array | `["vc+sd-jwt"]` | Credential formats in preference order |
 | `response_mode` | string | `"direct_post"` | How wallet sends response: `dc_api.jwt`, `direct_post.jwt`, `direct_post` |
 | `allow_qr_fallback` | boolean | `true` | Auto-fallback to QR code if DC API unavailable |
@@ -105,22 +103,51 @@ verifier:
     title: "Employee Verification"
     subtitle: "Present your employee credential to access this service"
     theme: "blue"                    # light, dark, blue, purple
-    primary_color: "#1e40af"         # Override theme color
-    secondary_color: "#1e3a8a"
+    primary_color: "#1e40af"         # overrides the theme's primary
+    secondary_color: "#1e3a8a"       # overrides the theme's secondary
     logo_url: "https://example.com/logo.png"
-    custom_css: |
-      .container { max-width: 600px; }
-    # css_file: "/path/to/custom.css"
+    css_file: "https://static.example.com/verifier.css"
 ```
+
+`logo_url` and `css_file` are both fetched by the browser, so each has to be a
+URL the browser can reach - an absolute `https` URL, or a path this deployment
+serves. Neither is read from disk. `css_file` was previously documented as "a
+path to an external CSS file", with a filesystem path for an example; such a
+value is requested from the verifier and answered with a 404. The stylesheet is
+linked after the built-in one, so it can override it.
+
+`logo_url` applies to this page alone.
+
+The two logo settings do not overlap, and between them they still do not cover
+every page:
+
+| Page | Logo comes from |
+| ---- | --------------- |
+| this one (`authorize_enhanced.html`) | `logo_url` only |
+| consent, offers, callback, presentation-definition, dashboard, admin | `common.branding.logo_path`, served in place of `/static/logo.png` |
+| registry admin GUI, shared error page | `common.branding.logo_path` |
+| credential display, payment | no logo at all — neither setting reaches them |
+
+`common.branding.logo_path` names a PNG on disk; `logo_url` is a URL the
+browser fetches. Setting both brands every page that shows a logo. The
+credential display and payment pages show none, so there is nothing for either
+setting to replace there.
 
 ### Theming Options
 
-| Theme | Primary Color | Secondary Color | Best For |
-|-------|--------------|-----------------|----------|
-| `light` | `#3182ce` | `#2c5282` | Default, general purpose |
-| `dark` | `#3182ce` | `#2c5282` | Dark mode preference |
-| `blue` | `#3182ce` | `#2c5282` | Corporate, professional |
-| `purple` | `#805ad5` | `#553c9a` | Creative, modern |
+A theme picks the two brand colors and, for `dark`, the page's surface and
+text colors. `primary_color` and `secondary_color` override whichever pair the
+theme picked, independently of each other.
+
+| Theme | Primary | Secondary | Surfaces | Best for |
+|-------|---------|-----------|----------|----------|
+| `light` | `#3182ce` | `#2c5282` | light | default, general purpose |
+| `dark` | `#3182ce` | `#2c5282` | dark | dark mode preference |
+| `blue` | `#3182ce` | `#2c5282` | light | corporate, professional |
+| `purple` | `#805ad5` | `#553c9a` | light | creative, modern |
+
+`light` and `blue` are the same theme under two names; `blue` is kept because
+deployments configure it.
 
 ## Browser Support
 
@@ -136,13 +163,31 @@ The W3C Digital Credentials API is currently supported in:
 
 ### JWT Authorization Request (JAR)
 
-When `use_jar: true`, the verifier:
+The request object is **always** a signed JWT, served from
+`GET /verification/request-object/{session_id}` as
+`application/oauth-authz-req+jwt`. This is not configurable:
 
-1. Creates a signed JWT containing the authorization request
-2. Wallet validates the signature before processing
-3. Prevents parameter tampering and injection attacks
+1. The verifier creates a signed JWT containing the authorization request
+2. The wallet validates the signature before processing
+3. Parameter tampering and injection are prevented
 
-**Recommendation**: Always enable JAR in production environments.
+**Who requires this.** Core OpenID4VP 1.0 does *not*: its Digital
+Credentials API binding defines both an unsigned and a signed request mode
+(the `openid4vp-v1-unsigned` and `openid4vp-v1-signed` protocol
+identifiers), and a plain-JSON request object is a conformant choice there.
+It is the **HAIP verifier profile** that mandates a signed request object,
+and that is the profile this verifier targets.
+
+So signed-only is this deployment's decision plus HAIP's requirement, not a
+constraint core OpenID4VP imposes. It is also the only mode vc has ever
+implemented: the request-object endpoint has always returned a signed JWT,
+and no plain-JSON endpoint was ever registered to serve the other mode.
+
+The former `use_jar` option did not choose between the two. Its false arm -
+the default - pointed at a route that does not exist, so the DC API flow
+404'd out of the box (SUNET/vc#755). It was removed rather than made to
+work: implementing the unsigned mode is a feature, and one HAIP would
+forbid, so it is not something a bugfix should add by the back door.
 
 ### Response Modes
 
@@ -294,7 +339,6 @@ When `show_raw_credential: true`, the full credential (including potentially und
    verifier:
      digital_credentials:
        enabled: true
-       use_jar: false              # Easier debugging
        response_mode: "direct_post"  # Simpler for testing
        preferred_formats: ["vc+sd-jwt"]
    ```

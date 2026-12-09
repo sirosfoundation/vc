@@ -6,6 +6,8 @@ import (
 	"net/http"
 
 	"github.com/SUNET/vc/internal/apigw/apiv1"
+	"github.com/SUNET/vc/pkg/httphelpers"
+	"github.com/SUNET/vc/pkg/mdoc"
 	"github.com/SUNET/vc/pkg/model"
 	"github.com/SUNET/vc/pkg/vcclient"
 
@@ -53,10 +55,20 @@ func (s *Service) endpointUserLookup(ctx context.Context, c *gin.Context) (any, 
 	}
 
 	vctm, err := s.apiv1.GetVCTMFromScope(ctx, &apiv1.GetVCTMFromScopeRequest{Scope: scope})
-	if err != nil {
+	if err != nil && !errors.Is(err, apiv1.ErrScopeIsMDoc) {
 		span.SetStatus(codes.Error, err.Error())
 		s.log.Error(err, "endpointUserLookup: error getting VCTM from scope")
 		return nil, err
+	}
+
+	var mddl *mdoc.MDDLSchema
+	if errors.Is(err, apiv1.ErrScopeIsMDoc) {
+		mddl, err = s.apiv1.GetMDDLFromScope(ctx, &apiv1.GetMDDLFromScopeRequest{Scope: scope})
+		if err != nil {
+			span.SetStatus(codes.Error, err.Error())
+			s.log.Error(err, "endpointUserLookup: error getting MDDL from scope")
+			return nil, err
+		}
 	}
 
 	requestURI, ok := session.Get("request_uri").(string)
@@ -69,8 +81,16 @@ func (s *Service) endpointUserLookup(ctx context.Context, c *gin.Context) (any, 
 
 	s.log.Debug("endpointUserLookup", "requestURI", requestURI)
 
+	// Read once, and across every field line: see AcceptLanguageOf.
+	acceptLanguage := httphelpers.AcceptLanguageOf(c)
+
 	request := &vcclient.UserLookupRequest{
 		RequestURI: requestURI,
+		// The consent page names the credential in the holder's language
+		// where the metadata has one, so the browser's preference has to
+		// reach apiv1; it has no other way to learn it.
+		Locales:         httphelpers.AcceptedLanguages(acceptLanguage),
+		RejectedLocales: httphelpers.RejectedLanguages(acceptLanguage),
 	}
 
 	authProvider, ok := session.Get("auth_provider").(string)
@@ -83,6 +103,7 @@ func (s *Service) endpointUserLookup(ctx context.Context, c *gin.Context) (any, 
 
 	request.AuthProvider = authProvider
 	request.VCTM = vctm
+	request.MDDL = mddl
 
 	switch authProvider {
 	case model.AuthProviderOpenID4VP:

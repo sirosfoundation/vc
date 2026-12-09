@@ -311,7 +311,8 @@ func TestAuthScopesSelfReference(t *testing.T) {
 			ds: model.DataSources{
 				Datastore: model.DatastoreConfig{Scopes: map[string]model.DatastoreScope{
 					"eduid": {
-						AuthProvider: model.AuthProviderOpenID4VP,
+						AuthProvider:    model.AuthProviderOpenID4VP,
+						AuthenticSource: "SUNET",
 						AuthScopes: map[string]model.AuthScopeEntry{
 							"pid": {AuthClaims: []string{"given_name"}},
 						},
@@ -320,6 +321,70 @@ func TestAuthScopesSelfReference(t *testing.T) {
 			},
 			shouldError:   false,
 			errorContains: "",
+		},
+		{
+			name: "identity_attributes and document_claims on an auth scope pass",
+			ds: model.DataSources{
+				Datastore: model.DatastoreConfig{Scopes: map[string]model.DatastoreScope{
+					"nym_auth": {
+						AuthProvider:    model.AuthProviderOpenID4VP,
+						AuthenticSource: "SUNET",
+						AuthScopes: map[string]model.AuthScopeEntry{
+							"pid": {AuthClaims: []string{"given_name", "birthdate"}, IdentityAttributes: map[string]string{"birthdate": "birth_date"}, DocumentClaims: map[string]string{"birthdate": "birth_date"}},
+						},
+					},
+				}},
+			},
+			shouldError:   false,
+			errorContains: "",
+		},
+		{
+			name: "identity_attributes for a claim that is not an auth claim is rejected",
+			ds: model.DataSources{
+				Datastore: model.DatastoreConfig{Scopes: map[string]model.DatastoreScope{
+					"nym_auth": {
+						AuthProvider:    model.AuthProviderOpenID4VP,
+						AuthenticSource: "SUNET",
+						AuthScopes: map[string]model.AuthScopeEntry{
+							"pid": {AuthClaims: []string{"given_name"}, IdentityAttributes: map[string]string{"birthdate": "birth_date"}},
+						},
+					},
+				}},
+			},
+			shouldError:   true,
+			errorContains: "identity_attribute_not_an_auth_claim",
+		},
+		{
+			name: "identity_attributes naming an unknown attribute is rejected",
+			ds: model.DataSources{
+				Datastore: model.DatastoreConfig{Scopes: map[string]model.DatastoreScope{
+					"nym_auth": {
+						AuthProvider:    model.AuthProviderOpenID4VP,
+						AuthenticSource: "SUNET",
+						AuthScopes: map[string]model.AuthScopeEntry{
+							"pid": {AuthClaims: []string{"birthdate"}, IdentityAttributes: map[string]string{"birthdate": "dob"}},
+						},
+					},
+				}},
+			},
+			shouldError:   true,
+			errorContains: "identity_attribute_unknown",
+		},
+		{
+			name: "document_claims with a nested target is rejected",
+			ds: model.DataSources{
+				Datastore: model.DatastoreConfig{Scopes: map[string]model.DatastoreScope{
+					"nym_auth": {
+						AuthProvider:    model.AuthProviderOpenID4VP,
+						AuthenticSource: "SUNET",
+						AuthScopes: map[string]model.AuthScopeEntry{
+							"pid": {AuthClaims: []string{"given_name"}, DocumentClaims: map[string]string{"birthdate": "a.b"}},
+						},
+					},
+				}},
+			},
+			shouldError:   true,
+			errorContains: "document_claim_target_must_be_top_level",
 		},
 		{
 			name: "empty datastore passes",
@@ -334,7 +399,8 @@ func TestAuthScopesSelfReference(t *testing.T) {
 			ds: model.DataSources{
 				Datastore: model.DatastoreConfig{Scopes: map[string]model.DatastoreScope{
 					"diploma": {
-						AuthProvider: model.AuthProviderOpenID4VP,
+						AuthProvider:    model.AuthProviderOpenID4VP,
+						AuthenticSource: "SUNET",
 						AuthScopes: map[string]model.AuthScopeEntry{
 							"pid": {AuthClaims: []string{"given_name", "family_name"}},
 						},
@@ -392,7 +458,8 @@ func TestAuthScopesSelfReference(t *testing.T) {
 			ds: model.DataSources{
 				Datastore: model.DatastoreConfig{Scopes: map[string]model.DatastoreScope{
 					"ehic": {
-						AuthProvider: model.AuthProviderOpenID4VP,
+						AuthProvider:    model.AuthProviderOpenID4VP,
+						AuthenticSource: "SUNET",
 						AuthScopes: map[string]model.AuthScopeEntry{
 							"pid":   {AuthClaims: []string{"given_name", "family_name", "birth_date"}},
 							"eduid": {AuthClaims: []string{"given_name", "family_name", "date_of_birth"}},
@@ -435,8 +502,9 @@ func TestAuthScopesSelfReference(t *testing.T) {
 			ds: model.DataSources{
 				Datastore: model.DatastoreConfig{Scopes: map[string]model.DatastoreScope{
 					"pid": {
-						AuthProvider: model.AuthProviderSAML,
-						AuthClaims:   []string{"given_name", "family_name"},
+						AuthProvider:    model.AuthProviderSAML,
+						AuthenticSource: "SUNET",
+						AuthClaims:      []string{"given_name", "family_name"},
 					},
 				}},
 			},
@@ -447,12 +515,80 @@ func TestAuthScopesSelfReference(t *testing.T) {
 			ds: model.DataSources{
 				Datastore: model.DatastoreConfig{Scopes: map[string]model.DatastoreScope{
 					"pid": {
-						AuthProvider: model.AuthProviderOIDC,
-						AuthClaims:   []string{"given_name"},
+						AuthProvider:    model.AuthProviderOIDC,
+						AuthenticSource: "SUNET",
+						AuthClaims:      []string{"given_name"},
 					},
 				}},
 			},
 			shouldError: false,
+		},
+		{
+			name: "saml without authentic_source is rejected",
+			ds: model.DataSources{
+				Datastore: model.DatastoreConfig{Scopes: map[string]model.DatastoreScope{
+					"pid": {
+						AuthProvider: model.AuthProviderSAML,
+						AuthClaims:   []string{"given_name"},
+					},
+				}},
+			},
+			shouldError:   true,
+			errorContains: "authentic_source_required_for_identity_mapping",
+		},
+		{
+			name: "openid4vp without authentic_source is rejected",
+			ds: model.DataSources{
+				Datastore: model.DatastoreConfig{Scopes: map[string]model.DatastoreScope{
+					"eduid": {
+						AuthProvider: model.AuthProviderOpenID4VP,
+						AuthScopes: map[string]model.AuthScopeEntry{
+							"pid": {AuthClaims: []string{"given_name"}},
+						},
+					},
+				}},
+			},
+			shouldError:   true,
+			errorContains: "authentic_source_required_for_identity_mapping",
+		},
+		{
+			name: "preauth on datastore with no auth_claims/auth_scopes passes",
+			ds: model.DataSources{
+				Datastore: model.DatastoreConfig{Scopes: map[string]model.DatastoreScope{
+					"micro_credential": {
+						AuthProvider: model.AuthProviderPreAuth,
+					},
+				}},
+			},
+			shouldError: false,
+		},
+		{
+			name: "preauth on datastore with auth_claims is rejected",
+			ds: model.DataSources{
+				Datastore: model.DatastoreConfig{Scopes: map[string]model.DatastoreScope{
+					"micro_credential": {
+						AuthProvider: model.AuthProviderPreAuth,
+						AuthClaims:   []string{"given_name"},
+					},
+				}},
+			},
+			shouldError:   true,
+			errorContains: "auth_claims_not_allowed_for_preauth",
+		},
+		{
+			name: "preauth on datastore with auth_scopes is rejected",
+			ds: model.DataSources{
+				Datastore: model.DatastoreConfig{Scopes: map[string]model.DatastoreScope{
+					"micro_credential": {
+						AuthProvider: model.AuthProviderPreAuth,
+						AuthScopes: map[string]model.AuthScopeEntry{
+							"pid": {AuthClaims: []string{"given_name"}},
+						},
+					},
+				}},
+			},
+			shouldError:   true,
+			errorContains: "auth_scopes_not_allowed_for_preauth",
 		},
 	}
 
@@ -467,6 +603,93 @@ func TestAuthScopesSelfReference(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestExternalAPIOpenID4VPAuthScopes(t *testing.T) {
+	validate, err := NewValidator()
+	require.NoError(t, err)
+
+	card := func(entry model.AuthScopeEntry) model.DataSources {
+		return model.DataSources{ExternalAPI: model.ExternalAPIConfig{Scopes: map[string]model.ExternalAPIScope{
+			"sis_enrollment": {
+				Remote:       "sis",
+				AuthProvider: model.AuthProviderOpenID4VP,
+				AuthScopes:   map[string]model.AuthScopeEntry{"student_card": entry},
+			},
+		}}}
+	}
+
+	tests := []struct {
+		name          string
+		ds            model.DataSources
+		errorContains string
+	}{
+		{
+			name: "auth claims alone pass",
+			ds:   card(model.AuthScopeEntry{AuthClaims: []string{"given_name", "family_name", "birthdate"}}),
+		},
+		{
+			name: "identity_attributes is refused, the person comes from prepare",
+			ds: card(model.AuthScopeEntry{
+				AuthClaims:         []string{"given_name"},
+				IdentityAttributes: map[string]string{"given_name": "given_name"},
+			}),
+			errorContains: "external_api_auth_scope_takes_only_auth_claims",
+		},
+		{
+			name: "document_claims is refused",
+			ds: card(model.AuthScopeEntry{
+				AuthClaims:     []string{"given_name"},
+				DocumentClaims: map[string]string{"given_name": "given_name"},
+			}),
+			errorContains: "external_api_auth_scope_takes_only_auth_claims",
+		},
+		{
+			name: "openid4vp without auth_scopes is rejected",
+			ds: model.DataSources{ExternalAPI: model.ExternalAPIConfig{Scopes: map[string]model.ExternalAPIScope{
+				"sis_enrollment": {Remote: "sis", AuthProvider: model.AuthProviderOpenID4VP},
+			}}},
+			errorContains: "auth_scopes_required_for_openid4vp",
+		},
+		{
+			name: "auth_scopes on oidc is rejected",
+			ds: model.DataSources{ExternalAPI: model.ExternalAPIConfig{Scopes: map[string]model.ExternalAPIScope{
+				"sis_enrollment": {
+					Remote:       "sis",
+					AuthProvider: model.AuthProviderOIDC,
+					AuthScopes:   map[string]model.AuthScopeEntry{"student_card": {AuthClaims: []string{"x"}}},
+				},
+			}}},
+			errorContains: "auth_scopes_only_for_openid4vp",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			err := validate.StructPartial(tt.ds)
+			if tt.errorContains == "" {
+				assert.NoError(t, err)
+				return
+			}
+			require.Error(t, err)
+			assert.Contains(t, err.Error(), tt.errorContains)
+		})
+	}
+}
+
+func TestExternalAPIScope_PreAuthRejected(t *testing.T) {
+	validate, err := NewValidator()
+	require.NoError(t, err)
+
+	scope := model.ExternalAPIScope{
+		Remote:       "ladok",
+		AuthProvider: model.AuthProviderPreAuth,
+	}
+
+	err = validate.Struct(scope)
+	require.Error(t, err, "external_api scopes must not accept preauth (no external preauth issuance path)")
+	assert.Contains(t, err.Error(), "auth_provider")
+	assert.Contains(t, err.Error(), "oneof")
 }
 
 func TestImagePNGValidator(t *testing.T) {
@@ -649,4 +872,84 @@ func TestAPIAuthJWKS_SourceValidation(t *testing.T) {
 		require.Error(t, err)
 		assert.Contains(t, err.Error(), "required_if")
 	})
+}
+
+// TestAsymmetricJWSAlgValidation: the key set behind jwks_uri is PUBLISHED,
+// so a symmetric algorithm turns it into a secret handout - configure HS256,
+// serve an `oct` key, and anyone who can fetch the key set mints registration
+// tokens. An allowlist, so an algorithm nobody thought about is refused
+// rather than forwarded to go-oidc.
+func TestAsymmetricJWSAlgValidation(t *testing.T) {
+	for _, alg := range []string{"RS256", "RS384", "RS512", "PS256", "PS384", "PS512", "ES256", "ES384", "ES512", "EdDSA"} {
+		assert.True(t, IsAsymmetricJWSAlg(alg), "%s signs with a private key", alg)
+	}
+	for _, alg := range []string{"HS256", "HS384", "HS512", "none", "", "RS255", "dir", "A128KW"} {
+		assert.False(t, IsAsymmetricJWSAlg(alg), "%s must not be accepted for a published key set", alg)
+	}
+
+	assert.True(t, IsAsymmetricJWKType("RSA"))
+	assert.True(t, IsAsymmetricJWKType("EC"))
+	assert.True(t, IsAsymmetricJWKType("OKP"))
+	assert.False(t, IsAsymmetricJWKType("oct"), "a shared secret has no public half")
+	assert.False(t, IsAsymmetricJWKType(""))
+}
+
+// TestAllowedSigningAlgsRejectsSymmetricAtStartup is the config half: the
+// allowlist above only protects anything if the struct tag applies it, and
+// the failure it prevents is a deployment that starts happily and hands its
+// signing key to everyone who can fetch its JWKS.
+func TestAllowedSigningAlgsRejectsSymmetricAtStartup(t *testing.T) {
+	validate, err := NewValidator()
+	require.NoError(t, err)
+
+	cfgWith := func(algs []string) *model.DynamicRegistrationJWTAuthConfig {
+		return &model.DynamicRegistrationJWTAuthConfig{
+			JWKSURI:            "https://issuer.example.com/jwks",
+			Issuer:             "https://issuer.example.com",
+			Audience:           "https://verifier.example.com/register",
+			AllowedSigningAlgs: algs,
+		}
+	}
+
+	assert.NoError(t, validate.Struct(cfgWith([]string{"RS256", "ES256"})))
+	assert.NoError(t, validate.Struct(cfgWith(nil)), "absent means the default applies")
+
+	for _, algs := range [][]string{
+		{"HS256"},
+		{"none"},
+		{"RS256", "HS512"},
+		{"RS256", "not-an-algorithm"},
+	} {
+		assert.Error(t, validate.Struct(cfgWith(algs)), "%v must not start", algs)
+	}
+}
+
+// TestHTTPSEndpointRequiresAHostname: url.Parse leaves Host as ":443" for
+// "https://:443/jwks", so a check on Host alone passes a URL with no host in
+// it. The service then starts on an endpoint nothing can be fetched from and
+// fails per request instead - for jwks_uri, as a 503 every time.
+func TestHTTPSEndpointRequiresAHostname(t *testing.T) {
+	validate, err := NewValidator()
+	require.NoError(t, err)
+
+	cfgWith := func(jwksURI string) *model.DynamicRegistrationJWTAuthConfig {
+		return &model.DynamicRegistrationJWTAuthConfig{
+			JWKSURI:  jwksURI,
+			Issuer:   "https://issuer.example.com",
+			Audience: "https://verifier.example.com/register",
+		}
+	}
+
+	assert.NoError(t, validate.Struct(cfgWith("https://issuer.example.com/jwks")))
+	assert.NoError(t, validate.Struct(cfgWith("https://issuer.example.com:8443/jwks")))
+
+	for _, uri := range []string{
+		"https://:443/jwks",
+		"https://:8443/jwks",
+		"https:///jwks",
+		"http://issuer.example.com/jwks",
+		"issuer.example.com/jwks",
+	} {
+		assert.Error(t, validate.Struct(cfgWith(uri)), "%q names no https host", uri)
+	}
 }

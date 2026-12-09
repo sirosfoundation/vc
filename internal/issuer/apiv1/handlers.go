@@ -40,6 +40,14 @@ func (c *Client) MakeSDJWT(ctx context.Context, req *CreateCredentialRequest) (*
 		return nil, err
 	}
 
+	// Parsed before a status list entry is allocated, so an invalid VCTM
+	// takes none. The same wording the builder's own parse uses.
+	vctm := &sdjwtvc.VCTM{}
+	if err := json.Unmarshal(req.VCTM, vctm); err != nil {
+		c.log.Error(err, "failed to parse inline VCTM", "scope", req.Scope)
+		return nil, fmt.Errorf("failed to parse inline VCTM: %w", err)
+	}
+
 	// Build credential options. The VCTM bytes and integrity hash come from
 	// the caller (APIGW) which already loaded and verified them from config.
 	// By accepting the VCTM inline the issuer never fetches arbitrary URLs,
@@ -120,13 +128,13 @@ func (c *Client) JWKS(ctx context.Context, in *apiv1_issuer.Empty) (*apiv1_issue
 	return reply, nil
 }
 
-// CreateMDocRequest is the request for creating an mDL credential
+// CreateMDocRequest is the request for creating an mdoc credential
 type CreateMDocRequest struct {
 	Scope           string `json:"scope" validate:"required"`
-	DocType         string `json:"doc_type" validate:"required"`
 	DocumentData    []byte `json:"document_data" validate:"required"`
 	DevicePublicKey []byte `json:"device_public_key" validate:"required"`
 	DeviceKeyFormat string `json:"device_key_format"` // "cose", "jwk", or "x509"
+	MDDL            []byte `json:"mddl" validate:"required"`
 }
 
 // CreateMDocReply is the reply for mDL credential creation
@@ -138,12 +146,11 @@ type CreateMDocReply struct {
 	ValidUntil        string `json:"valid_until"`
 }
 
-// MakeMDoc creates an mDL credential per ISO 18013-5
+// MakeMDoc creates credential per ISO 18013-5
 func (c *Client) MakeMDoc(ctx context.Context, req *CreateMDocRequest) (*CreateMDocReply, error) {
 	ctx, span := c.tracer.Start(ctx, "apiv1:MakeMDoc")
 	defer span.End()
-
-	c.log.Debug("MakeMDoc", "scope", req.Scope, "doc_type", req.DocType)
+	c.log.Debug("MakeMDoc", "scope", req.Scope)
 
 	if err := helpers.Check(ctx, c.cfg, req, c.log); err != nil {
 		c.log.Debug("Validation", "err", err)
@@ -167,15 +174,28 @@ func (c *Client) MakeMDoc(ctx context.Context, req *CreateMDocRequest) (*CreateM
 		return nil, fmt.Errorf("failed to parse device public key: %w", err)
 	}
 
-	// Parse document data into MDoc structure
-	var mdocData mdoc.MDoc
-	if err := json.Unmarshal(req.DocumentData, &mdocData); err != nil {
-		c.log.Error(err, "failed to parse document data")
-		return nil, fmt.Errorf("failed to parse document data: %w", err)
+	// Load the MDDL schema supplied inline by the caller (APIGW), which
+	// already loaded and verified it from config — the issuer never fetches
+	// arbitrary URLs itself, and never needs a doctype-specific Go struct.
+	schema, err := mdoc.LoadMDDLSchema(req.MDDL)
+	if err != nil {
+		c.log.Error(err, "failed to load MDDL schema")
+		return nil, fmt.Errorf("failed to load MDDL schema: %w", err)
 	}
+
+	// Size the IssuerSignedItem salts the way the circuit catalog says the
+	// schema's declared zk_systems need them - see resolveZkSaltBytes. A
+	// no-op for a schema that declares none, which is every non-ZK mdoc.
+	saltBytes, err := c.resolveZkSaltBytes(ctx, schema)
+	if err != nil {
+		c.log.Error(err, "failed to resolve the ZK salt length", "doctype", schema.DocType)
+		return nil, err
+	}
+	schema.ZkSaltBytes = saltBytes
 
 	// Allocate status list entry for revocation support (if registry is configured)
 	var statusSection, statusIndex int64
+	var msoStatus *mdoc.MSOStatusList
 	if c.registryClient != nil {
 		grpcReply, err := c.registryClient.TokenStatusListAddStatus(ctx, &apiv1_registry.TokenStatusListAddStatusRequest{
 			Status: 0, // VALID status for new credential
@@ -185,14 +205,19 @@ func (c *Client) MakeMDoc(ctx context.Context, req *CreateMDocRequest) (*CreateM
 		} else {
 			statusSection = grpcReply.GetSection()
 			statusIndex = grpcReply.GetIndex()
+			if statusIndex >= 0 && grpcReply.GetStatusListUri() != "" {
+				msoStatus = &mdoc.MSOStatusList{Idx: uint64(statusIndex), URI: grpcReply.GetStatusListUri()}
+			}
 			c.log.Debug("status list entry allocated for mdoc", "section", statusSection, "index", statusIndex)
 		}
 	}
 
-	// Issue the mDL
+	// Issue the mdoc
 	issuanceReq := &mdoc.IssuanceRequest{
 		DevicePublicKey: deviceKey,
-		MDoc:            &mdocData,
+		DocumentData:    req.DocumentData,
+		Schema:          schema,
+		Status:          msoStatus,
 	}
 
 	issued, err := c.mdocIssuer.Issue(issuanceReq)

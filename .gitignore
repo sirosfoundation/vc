@@ -2,6 +2,22 @@ cover.out
 coverage.html
 coverage.out
 bin/
+# `go build ./developer_tools/scripts/<tool>/` drops the binary in the
+# working directory, where `git add -A` will pick it up. Build via the
+# Makefile targets, which write to bin/ - this is the backstop.
+/opening_recover
+
+# Native ZK/PPID verification (opt-in, "zknative" build tag): local
+# zk-cred-longfellow checkout + staged Go C-ABI library/header, populated by
+# `make zk-native-lib`. Never committed - fetched/built on demand.
+/third_party/
+
+# zk-cred-vega's verifier-key test fixture (~105MB decompressed) - unlike
+# pkg/mdoc/testdata/zk_native's small Longfellow fixtures, this one is too
+# large to commit. Regenerate via `cargo test --release
+# go_ffi::tests::dump_golden_fixture_for_go_smoke_test -- --ignored` in a
+# zk-cred-vega checkout (see pkg/mdoc/zknative_vega/verifier_test.go).
+/pkg/mdoc/zknative_vega/testdata/
 pki/*
 !pki/create_pki.sh
 redis-data/
@@ -23,6 +39,10 @@ developer_tools/pki/*
 /persistent
 /registry
 /verifier
+/jwt_issuer
+
+# gen_bootstrap gzip artifacts (committed copies live under fly/dev/bootstrapping/)
+bootstrapping/*.json.gz
 
 # Working documents (not tracked in git)
 PR_STRATEGY.md
@@ -46,3 +66,8 @@ tmp/
 
 # Runtime secrets – never commit real values
 secrets.yaml
+
+# Per-profile secrets from the removed Fly tooling. Nothing generates these
+# any more, but a checkout that ran the old `make fly-launch-*` still has
+# them, and un-ignoring a real secret is not worth the tidiness.
+/secrets.sunet-vc*.yaml

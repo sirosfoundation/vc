@@ -15,6 +15,12 @@ import (
 	jwtv5 "github.com/golang-jwt/jwt/v5"
 )
 
+// proofIatClockSkew is the tolerance applied when checking that a proof JWT's
+// iat isn't in the future. Without it, any wallet clock even fractionally
+// ahead of this server's (routine NTP jitter, not misconfiguration) fails
+// every credential request outright.
+const proofIatClockSkew = 30 * time.Second
+
 // ProofJWTToken represents a JWT proof token as defined in OpenID4VCI 1.0 Appendix F.1
 // https://openid.net/specs/openid-4-verifiable-credential-issuance-1_0.html#name-jwt-proof-type
 type ProofJWTToken string
@@ -50,6 +56,11 @@ type ProofJWTClaims struct {
 
 	// Iss is the issuer (client_id), OPTIONAL
 	Iss string `json:"iss,omitempty"`
+
+	// AuxiliaryData is the Wallet's Auxiliary Data Entries, OPTIONAL
+	// (Credential Auxiliary Data). ExtractAuxiliaryData decodes it, so
+	// validating the proof is independent of it.
+	AuxiliaryData json.RawMessage `json:"auxiliary_data,omitempty"`
 }
 
 // ProofJWK represents a JSON Web Key in a proof header
@@ -211,6 +222,16 @@ func (p ProofJWTToken) ExtractSubjectDID() string {
 	return claims.Iss
 }
 
+// ExtractAuxiliaryData returns the hash_commitment entries of the
+// auxiliary_data claim. Use it only on a proof that Verify accepted.
+func (p ProofJWTToken) ExtractAuxiliaryData() ([]AuxiliaryDataEntry, error) {
+	var claims ProofJWTClaims
+	if err := jwtPayload(string(p), &claims); err != nil {
+		return nil, err
+	}
+	return decodeWalletAuxiliaryData(claims.AuxiliaryData)
+}
+
 // ExtractNonce extracts the nonce claim from the JWT proof without verifying signature.
 func (p ProofJWTToken) ExtractNonce() string {
 	if p == "" {
@@ -283,12 +304,14 @@ func (p ProofJWTToken) Verify(publicKey crypto.PublicKey, opts *VerifyProofOptio
 			}
 		}
 
-		// iat: validate not in the future
+		// iat: validate not in the future, allowing for clock skew between the
+		// wallet and this server (matches pkg/oauth2/client_assertion_verifier.go's
+		// clockSkew tolerance for the same kind of client-supplied iat check).
 		t, err := claims.GetIssuedAt()
 		if err != nil {
 			return nil, &Error{Err: ErrInvalidCredentialRequest, ErrorDescription: "failed to parse iat claim"}
 		}
-		if t.After(time.Now()) {
+		if t.After(time.Now().Add(proofIatClockSkew)) {
 			return nil, &Error{Err: ErrInvalidCredentialRequest, ErrorDescription: "iat claim value is in the future"}
 		}
 
@@ -321,8 +344,7 @@ func (p ProofJWTToken) Verify(publicKey crypto.PublicKey, opts *VerifyProofOptio
 	})
 	if err != nil {
 		// If the error is already an OpenID4VCI error (from keyFunc), return it as-is
-		var vciErr *Error
-		if errors.As(err, &vciErr) {
+		if vciErr, ok := errors.AsType[*Error](err); ok {
 			return vciErr
 		}
 		// Wrap JWT library errors (signature verification failures, etc.) as invalid_proof

@@ -397,3 +397,150 @@ func TestPresentationBuilder_ScopePriority(t *testing.T) {
 			dcql.Credentials[0].ID)
 	}
 }
+
+// TestPresentationBuilder_CopyDCQLMetaQuery verifies that copyDCQL preserves
+// all MetaQuery fields (DoctypeValue, TypeValues) for non-SD-JWT formats.
+// This is a regression test for the bug where copyDCQL only copied VCTValues.
+func TestPresentationBuilder_CopyDCQLMetaQuery(t *testing.T) {
+	tests := []struct {
+		name           string
+		fixture        string
+		scopes         []string
+		expectedFormat string
+		checkMeta      func(t *testing.T, cred openid4vp.CredentialQuery)
+	}{
+		{
+			name:           "mso_mdoc preserves DoctypeValue",
+			fixture:        "../configuration/testdata/mdoc_template.yaml",
+			scopes:         []string{"openid", "mdl"},
+			expectedFormat: "mso_mdoc",
+			checkMeta: func(t *testing.T, cred openid4vp.CredentialQuery) {
+				if cred.Meta.DoctypeValue != "org.iso.18013.5.1.mDL" {
+					t.Errorf("Expected DoctypeValue 'org.iso.18013.5.1.mDL', got %q", cred.Meta.DoctypeValue)
+				}
+			},
+		},
+		{
+			name:           "ldp_vc preserves TypeValues",
+			fixture:        "../configuration/testdata/w3c_vc_template.yaml",
+			scopes:         []string{"openid", "diploma"},
+			expectedFormat: "ldp_vc",
+			checkMeta: func(t *testing.T, cred openid4vp.CredentialQuery) {
+				if len(cred.Meta.TypeValues) == 0 {
+					t.Fatal("Expected TypeValues to be preserved, got empty")
+				}
+				expected := []string{
+					"https://www.w3.org/2018/credentials#VerifiableCredential",
+					"https://example.org/credentials#UniversityDiploma",
+				}
+				if len(cred.Meta.TypeValues[0]) != len(expected) {
+					t.Fatalf("Expected %d types, got %d", len(expected), len(cred.Meta.TypeValues[0]))
+				}
+				for i, want := range expected {
+					if cred.Meta.TypeValues[0][i] != want {
+						t.Errorf("TypeValues[0][%d] = %q, want %q", i, cred.Meta.TypeValues[0][i], want)
+					}
+				}
+			},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			ctx := t.Context()
+			config, err := configuration.LoadPresentationRequestsFromFile(ctx, tt.fixture)
+			if err != nil {
+				t.Fatalf("Failed to load config: %v", err)
+			}
+
+			builder := openid4vp.NewPresentationBuilder(config.GetEnabledTemplates())
+			dcql, err := builder.BuildDCQLQuery(ctx, tt.scopes)
+			if err != nil {
+				t.Fatalf("BuildDCQLQuery failed: %v", err)
+			}
+			if dcql == nil || len(dcql.Credentials) == 0 {
+				t.Fatal("Expected at least one credential in DCQL")
+			}
+
+			cred := dcql.Credentials[0]
+			if cred.Format != tt.expectedFormat {
+				t.Errorf("Expected format %s, got %s", tt.expectedFormat, cred.Format)
+			}
+			tt.checkMeta(t, cred)
+
+			if err := openid4vp.ValidateCredentialQuery(cred); err != nil {
+				t.Errorf("Credential query failed validation: %v", err)
+			}
+		})
+	}
+}
+
+// TestTemplateSelectionIsConsistentAndDeterministic pins the one thing the
+// request path and the claim-mapping path must agree on: which template.
+//
+// FindTemplateByScopes used to range the templates map and take any scope
+// overlap, while TemplateDCQLQuery used the scope index with non-standard
+// scopes first. Map order is random, so a request overlapping two templates
+// could be BUILT from one and have the other's claim mappings applied to
+// whatever came back, differently on different runs.
+//
+// Note the loader already refuses one scope in two templates
+// (validateNoDuplicateScopes), so the ambiguity is a request naming scopes
+// from several templates, not two templates claiming one scope.
+func TestTemplateSelectionIsConsistentAndDeterministic(t *testing.T) {
+	ctx := t.Context()
+
+	config, err := configuration.LoadPresentationRequestsFromFile(ctx, "../configuration/testdata/overlapping_scope_templates.yaml")
+	if err != nil {
+		t.Fatalf("Failed to load test config: %v", err)
+	}
+	builder := openid4vp.NewPresentationBuilder(config.GetEnabledTemplates())
+
+	tests := []struct {
+		name   string
+		scopes []string
+		want   string
+	}{
+		{"a request within one template", []string{"openid", "profile", "pid"}, "pid_basic"},
+
+		// Two credential scopes from different templates: request order
+		// decides, and both paths have to read it the same way.
+		{"two credential scopes, pid first", []string{"openid", "pid", "eduid"}, "pid_basic"},
+		{"two credential scopes, eduid first", []string{"openid", "eduid", "pid"}, "eduid_basic"},
+
+		// profile is a standard OIDC scope, so it is considered only after
+		// every credential scope - it never decides which template answers.
+		{"a standard scope never decides it", []string{"openid", "profile", "eduid"}, "eduid_basic"},
+		{"even when it comes first", []string{"profile", "openid", "eduid"}, "eduid_basic"},
+
+		// With nothing else to go on, the standard scope still resolves.
+		{"a standard scope alone still resolves", []string{"openid", "profile"}, "pid_basic"},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			// Repeated, because the defect was map iteration order: one pass
+			// could pass by luck.
+			for range 50 {
+				extraction := builder.FindTemplateByScopes(tt.scopes)
+				if extraction == nil {
+					t.Fatalf("FindTemplateByScopes(%v) found nothing", tt.scopes)
+				}
+				if extraction.GetID() != tt.want {
+					t.Fatalf("claim extraction chose %q, want %q", extraction.GetID(), tt.want)
+				}
+
+				_, templateScopes, ok := builder.TemplateDCQLQuery(ctx, tt.scopes)
+				if !ok {
+					t.Fatalf("TemplateDCQLQuery(%v) built nothing", tt.scopes)
+				}
+				// The request path returns the chosen template's own scopes;
+				// they must be the scopes of the template extraction picked.
+				if !slices.Equal(templateScopes, extraction.GetOIDCScopes()) {
+					t.Fatalf("request built from scopes %v but claims mapped by template %q with scopes %v",
+						templateScopes, extraction.GetID(), extraction.GetOIDCScopes())
+				}
+			}
+		})
+	}
+}

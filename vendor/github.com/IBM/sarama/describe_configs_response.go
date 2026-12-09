@@ -21,6 +21,12 @@ func (s ConfigSource) String() string {
 		return "StaticBroker"
 	case SourceDefault:
 		return "Default"
+	case SourceDynamicBrokerLogger:
+		return "DynamicBrokerLogger"
+	case SourceClientMetrics:
+		return "ClientMetrics"
+	case SourceGroup:
+		return "Group"
 	}
 	return fmt.Sprintf("Source Invalid: %d", int(s))
 }
@@ -32,6 +38,9 @@ const (
 	SourceDynamicDefaultBroker
 	SourceStaticBroker
 	SourceDefault
+	SourceDynamicBrokerLogger
+	SourceClientMetrics
+	SourceGroup
 )
 
 type ConfigType int8
@@ -129,9 +138,12 @@ func (r *DescribeConfigsResponse) decode(pd packetDecoder, version int16) (err e
 	if err != nil {
 		return err
 	}
+	if n < 0 {
+		return errInvalidArrayLength
+	}
 
 	r.Resources = make([]*ResourceResponse, n)
-	for i := 0; i < n; i++ {
+	for i := range n {
 		rr := &ResourceResponse{}
 		if err := rr.decode(pd, version); err != nil {
 			return err
@@ -251,9 +263,12 @@ func (r *ResourceResponse) decode(pd packetDecoder, version int16) (err error) {
 	if err != nil {
 		return err
 	}
+	if n < 0 {
+		return errInvalidArrayLength
+	}
 
 	r.Configs = make([]*ConfigEntry, n)
-	for i := 0; i < n; i++ {
+	for i := range n {
 		c := &ConfigEntry{}
 		if err := c.decode(pd, version); err != nil {
 			return err
@@ -360,9 +375,12 @@ func (r *ConfigEntry) decode(pd packetDecoder, version int16) (err error) {
 		if err != nil {
 			return err
 		}
+		if n < 0 {
+			return errInvalidArrayLength
+		}
 		r.Synonyms = make([]*ConfigSynonym, n)
 
-		for i := 0; i < n; i++ {
+		for i := range n {
 			s := &ConfigSynonym{}
 			if err := s.decode(pd, version); err != nil {
 				return err

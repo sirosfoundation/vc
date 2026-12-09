@@ -8,7 +8,10 @@ import (
 	"crypto/elliptic"
 	"crypto/rand"
 	"crypto/x509"
+	"encoding/base64"
+	"encoding/json"
 	"fmt"
+	"math"
 	"time"
 
 	"github.com/fxamacker/cbor/v2"
@@ -24,6 +27,8 @@ type Issuer struct {
 	defaultValidity time.Duration
 	// Digest algorithm to use
 	digestAlgorithm DigestAlgorithm
+	// pseudonymSeed enables attaching a random seed as the pseudonym_seed claim. Default: false.
+	pseudonymSeed bool
 }
 
 // IssuerConfig contains configuration for creating an Issuer.
@@ -32,6 +37,7 @@ type IssuerConfig struct {
 	CertificateChain []*x509.Certificate
 	DefaultValidity  time.Duration
 	DigestAlgorithm  DigestAlgorithm
+	PseudonymSeed    bool
 }
 
 // NewIssuer creates a new mDL issuer.
@@ -64,8 +70,15 @@ func NewIssuer(config IssuerConfig) (*Issuer, error) {
 		certChain:       config.CertificateChain,
 		defaultValidity: validity,
 		digestAlgorithm: digestAlg,
+		pseudonymSeed:   config.PseudonymSeed,
 	}
 	return issuer, nil
+}
+
+// CertificateChain returns the issuer's certificate chain.
+// The DS (leaf) certificate is first, followed by intermediates, then the IACA root.
+func (i *Issuer) CertificateChain() []*x509.Certificate {
+	return i.certChain
 }
 
 // validateKeyPair checks that the private key matches the certificate's public key.
@@ -94,12 +107,21 @@ func validateKeyPair(priv crypto.Signer, cert *x509.Certificate) error {
 	return nil
 }
 
-// IssuanceRequest contains the data for issuing an mDL.
+// IssuanceRequest contains the data for issuing an mdoc credential.
 type IssuanceRequest struct {
 	// Holder's device public key
 	DevicePublicKey crypto.PublicKey
-	// mDL data elements
-	MDoc *MDoc
+	// DocumentData is the credential subject data as raw JSON, keyed by
+	// element identifier (e.g. {"family_name": "...", "birth_date": "..."}).
+	// Its shape is driven entirely by Schema — the issuer never needs a
+	// doctype-specific Go struct.
+	DocumentData []byte
+	// Schema describes the document type, namespace(s), mandatory/optional
+	// claims, and value encoding for this issuance (the mdoc analogue of an
+	// SD-JWT VCTM).
+	Schema *MDDLSchema
+	// Status, when set, is embedded in the signed MSO so verifiers can check revocation.
+	Status *MSOStatusList
 	// Custom validity period (optional)
 	ValidFrom  *time.Time
 	ValidUntil *time.Time
@@ -116,16 +138,32 @@ type IssuedDocumentMdoc struct {
 	ValidUntil time.Time
 }
 
-// Issue creates a signed mDL document from the request.
+// Issue creates a signed mdoc document from the request.
 func (i *Issuer) Issue(req *IssuanceRequest) (*IssuedDocumentMdoc, error) {
+	if req == nil {
+		return nil, fmt.Errorf("IssuanceRequest must not be nil")
+	}
+
 	// Accumulator for document errors instead of throwing hard Go app errors
 	var documentErrors []DocumentError
 	var documents []DocumentMdoc
 	if req.DevicePublicKey == nil {
 		return nil, fmt.Errorf("device public key is required")
 	}
-	if req.MDoc == nil {
-		return nil, fmt.Errorf("mDL data is required")
+	if req.Schema == nil {
+		return nil, fmt.Errorf("schema is required")
+	}
+	if len(req.DocumentData) == 0 {
+		return nil, fmt.Errorf("document data is required")
+	}
+
+	var doc map[string]any
+	if err := json.Unmarshal(req.DocumentData, &doc); err != nil {
+		return nil, fmt.Errorf("parse document data: %w", err)
+	}
+
+	if err := i.injectPseudonymSeed(req.Schema, doc); err != nil {
+		return nil, fmt.Errorf("inject pseudonym seed: %w", err)
 	}
 
 	// Convert device public key to COSE key
@@ -145,25 +183,21 @@ func (i *Issuer) Issue(req *IssuanceRequest) (*IssuedDocumentMdoc, error) {
 	}
 
 	// Build the MSO
-	builder := NewMSOBuilder(DocType).
+	builder := NewMSOBuilder(req.Schema.DocType).
 		WithDigestAlgorithm(i.digestAlgorithm).
 		WithValidity(validFrom, validUntil).
 		WithDeviceKey(deviceKey).
-		WithSigner(i.signerKey, i.certChain)
-
-	// Add all mandatory data elements
-	if err := i.addMandatoryElements(builder, req.MDoc); err != nil {
-		return nil, fmt.Errorf("add mandatory elements: %w", err)
+		WithSigner(i.signerKey, i.certChain).
+		WithSaltBytes(req.Schema.ZkSaltBytes)
+	if req.Status != nil {
+		builder.WithStatus(req.Status.URI, req.Status.Idx)
 	}
 
-	// Add optional data elements
-	if err := i.addOptionalElements(builder, req.MDoc); err != nil {
-		return nil, fmt.Errorf("add optional elements: %w", err)
-	}
-
-	// Add driving privileges
-	if err := i.addDrivingPrivileges(builder, req.MDoc); err != nil {
-		return nil, fmt.Errorf("add driving privileges: %w", err)
+	// Add every claim declared by the schema, across all of its namespaces.
+	// This one generic pass replaces per-doctype element lists: adding a new
+	// mdoc document type requires only a new MDDL schema, never a Go change.
+	if err := i.addElements(builder, req.Schema, doc); err != nil {
+		return nil, fmt.Errorf("add elements: %w", err)
 	}
 
 	// Build and sign the MSO
@@ -198,9 +232,25 @@ func (i *Issuer) Issue(req *IssuanceRequest) (*IssuedDocumentMdoc, error) {
 		signedMSO.Payload,
 		signedMSO.Signature,
 	}
+	deviceAlg, err := AlgorithmForKey(req.DevicePublicKey)
+	if err != nil {
+		return nil, fmt.Errorf("failed to determine device key algorithm: %w", err)
+	}
+
+	deviceProtectedHeader, err := encoder.Marshal(map[int64]any{HeaderAlgorithm: deviceAlg})
+	if err != nil {
+		return nil, fmt.Errorf("failed to encode device protected header: %w", err)
+	}
+
+	deviceSigArray := []any{
+		deviceProtectedHeader, // Protected — alg derived from the actual device key
+		map[string]any{},      // Unprotected
+		nil,                   // Payload (detached)
+		[]byte{},              // Empty signature placeholder
+	}
 	// Everything encoded successfully: build response containing the document
 	innerDoc := DocumentMdoc{
-		DocType: DocType,
+		DocType: req.Schema.DocType,
 		IssuerSigned: IssuerSignedMdoc{
 			NameSpaces: issuerSignedNS,
 			IssuerAuth: issuerAuthArray,
@@ -208,7 +258,7 @@ func (i *Issuer) Issue(req *IssuanceRequest) (*IssuedDocumentMdoc, error) {
 		DeviceSigned: DeviceSignedMdoc{
 			NameSpaces: cbor.Tag{Number: 24, Content: emptyMapBytes},
 			DeviceAuth: DeviceAuthMdoc{
-				DeviceSignature: []byte{0xD2}, // Dynamic wallet signature placeholder
+				DeviceSignature: deviceSigArray, // Dynamic wallet signature placeholder
 			},
 		},
 	}
@@ -246,141 +296,195 @@ func (i *Issuer) Issue(req *IssuanceRequest) (*IssuedDocumentMdoc, error) {
 	return issuedDoc, nil
 }
 
-// addMandatoryElements adds all mandatory data elements to the builder.
-func (i *Issuer) addMandatoryElements(builder *MSOBuilder, mdoc *MDoc) error {
-	ns := Namespace
-
-	// Per ISO 18013-5 Table 5, mandatory elements
-	elements := map[string]any{
-		"family_name":            mdoc.FamilyName,
-		"given_name":             mdoc.GivenName,
-		"birth_date":             mdoc.BirthDate,
-		"issue_date":             mdoc.IssueDate,
-		"expiry_date":            mdoc.ExpiryDate,
-		"issuing_country":        mdoc.IssuingCountry,
-		"issuing_authority":      mdoc.IssuingAuthority,
-		"document_number":        mdoc.DocumentNumber,
-		"portrait":               mdoc.Portrait,
-		"driving_privileges":     mdoc.DrivingPrivileges,
-		"un_distinguishing_sign": mdoc.UNDistinguishingSign,
-	}
-
-	for elementID, value := range elements {
-		if err := builder.AddDataElement(ns, elementID, value); err != nil {
-			return fmt.Errorf("failed to add %s: %w", elementID, err)
-		}
-	}
-
-	return nil
-}
-
-// addOptionalElements adds optional data elements if present.
-func (i *Issuer) addOptionalElements(builder *MSOBuilder, mdoc *MDoc) error {
-	ns := Namespace
-
-	// Add optional elements only if they have values
-	optionalElements := map[string]any{
-		"family_name_national_character": mdoc.FamilyNameNationalCharacter,
-		"given_name_national_character":  mdoc.GivenNameNationalCharacter,
-		"signature_usual_mark":           mdoc.SignatureUsualMark,
-		"sex":                            mdoc.Sex,
-		"height":                         mdoc.Height,
-		"weight":                         mdoc.Weight,
-		"eye_colour":                     mdoc.EyeColour,
-		"hair_colour":                    mdoc.HairColour,
-		"birth_place":                    mdoc.BirthPlace,
-		"resident_address":               mdoc.ResidentAddress,
-		"portrait_capture_date":          mdoc.PortraitCaptureDate,
-		"age_in_years":                   mdoc.AgeInYears,
-		"age_birth_year":                 mdoc.AgeBirthYear,
-		"issuing_jurisdiction":           mdoc.IssuingJurisdiction,
-		"nationality":                    mdoc.Nationality,
-		"resident_city":                  mdoc.ResidentCity,
-		"resident_state":                 mdoc.ResidentState,
-		"resident_postal_code":           mdoc.ResidentPostalCode,
-		"resident_country":               mdoc.ResidentCountry,
-		"administrative_number":          mdoc.AdministrativeNumber,
-	}
-
-	// Add age_over attestations from the AgeOver struct
-	if mdoc.AgeOver != nil {
-		if mdoc.AgeOver.Over18 != nil {
-			if err := builder.AddDataElement(ns, "age_over_18", *mdoc.AgeOver.Over18); err != nil {
-				return fmt.Errorf("failed to add age_over_18: %w", err)
+// addElements walks every namespace and claim declared by the schema and, for
+// each claim present in doc, converts its value per the claim's declared CDDL
+// value_type and adds it to the builder. Missing mandatory claims are an
+// error; missing optional claims are silently skipped. This single function
+// serves every mdoc document type — there is no per-doctype branching here.
+func (i *Issuer) addElements(builder *MSOBuilder, schema *MDDLSchema, doc map[string]any) error {
+	for namespace, elements := range schema.Claims {
+		for elementID, meta := range elements {
+			raw, present := doc[elementID]
+			if !present || raw == nil {
+				if meta.Mandatory {
+					return fmt.Errorf("missing mandatory claim %q", elementID)
+				}
+				continue
 			}
-		}
-		if mdoc.AgeOver.Over21 != nil {
-			if err := builder.AddDataElement(ns, "age_over_21", *mdoc.AgeOver.Over21); err != nil {
-				return fmt.Errorf("failed to add age_over_21: %w", err)
-			}
-		}
-		if mdoc.AgeOver.Over25 != nil {
-			if err := builder.AddDataElement(ns, "age_over_25", *mdoc.AgeOver.Over25); err != nil {
-				return fmt.Errorf("failed to add age_over_25: %w", err)
-			}
-		}
-		if mdoc.AgeOver.Over65 != nil {
-			if err := builder.AddDataElement(ns, "age_over_65", *mdoc.AgeOver.Over65); err != nil {
-				return fmt.Errorf("failed to add age_over_65: %w", err)
-			}
-		}
-	}
 
-	for elementID, value := range optionalElements {
-		if !isZeroValue(value) {
-			if err := builder.AddDataElement(ns, elementID, value); err != nil {
+			value, err := convertElementValue(meta, raw)
+			if err != nil {
+				return fmt.Errorf("convert claim %q: %w", elementID, err)
+			}
+			if err := builder.AddDataElement(namespace, elementID, value); err != nil {
 				return fmt.Errorf("failed to add %s: %w", elementID, err)
 			}
 		}
 	}
-
 	return nil
 }
 
-// addDrivingPrivileges processes and adds driving privileges.
-func (i *Issuer) addDrivingPrivileges(builder *MSOBuilder, mdoc *MDoc) error {
-	// Driving privileges are already included as a mandatory element
-	// This method can be extended for additional privilege processing
-	return nil
-}
-
-// isZeroValue checks if a value is the zero value for its type.
-func isZeroValue(v any) bool {
-	if v == nil {
-		return true
-	}
-	switch val := v.(type) {
-	case string:
-		return val == ""
-	case []byte:
-		return len(val) == 0
-	case int, int8, int16, int32, int64:
-		return val == 0
-	case uint, uint8, uint16, uint32, uint64:
-		return val == 0
-	case float32:
-		return val == 0
-	case float64:
-		return val == 0
-	case bool:
-		return !val
-	case *bool:
-		return val == nil
-	case *uint:
-		return val == nil
-	case *string:
-		return val == nil
-	case time.Time:
-		return val.IsZero()
-	case *time.Time:
-		return val == nil
-	case FullDate:
-		return string(val) == ""
-	case TDate:
-		return string(val) == ""
+// convertElementValue converts a JSON-decoded value into the Go
+// representation fxamacker/cbor needs to encode it per ISO 18013-5: full-date
+// and tdate values are tagged strings, bstr values are raw bytes (accepted as
+// base64 in the source JSON). "array"/"map" claims recurse into meta.Elements
+// so nested fields (e.g. driving_privileges[].issue_date declared as
+// full-date) get the same conversion applied. Any value_type without
+// declared Elements, and any other value_type (tstr, bool, ...), passes
+// through unchanged.
+func convertElementValue(meta ClaimMetadata, raw any) (any, error) {
+	switch meta.ValueType {
+	case "array":
+		if len(meta.Elements) == 0 {
+			return raw, nil
+		}
+		arr, ok := raw.([]any)
+		if !ok {
+			return nil, fmt.Errorf("expected array, got %T", raw)
+		}
+		result := make([]any, len(arr))
+		for idx, item := range arr {
+			itemMap, ok := item.(map[string]any)
+			if !ok {
+				result[idx] = item
+				continue
+			}
+			converted, err := convertMapFields(meta.Elements, itemMap)
+			if err != nil {
+				return nil, fmt.Errorf("array item %d: %w", idx, err)
+			}
+			result[idx] = converted
+		}
+		return result, nil
+	case "map":
+		if len(meta.Elements) == 0 {
+			return raw, nil
+		}
+		m, ok := raw.(map[string]any)
+		if !ok {
+			return nil, fmt.Errorf("expected map, got %T", raw)
+		}
+		return convertMapFields(meta.Elements, m)
+	case "full-date":
+		s, ok := raw.(string)
+		if !ok {
+			return nil, fmt.Errorf("expected string for full-date, got %T", raw)
+		}
+		return FullDate(s), nil
+	case "tdate":
+		s, ok := raw.(string)
+		if !ok {
+			return nil, fmt.Errorf("expected string for tdate, got %T", raw)
+		}
+		return TDate(s), nil
+	case "bstr":
+		if b, ok := raw.([]byte); ok {
+			return b, nil
+		}
+		s, ok := raw.(string)
+		if !ok {
+			return nil, fmt.Errorf("expected base64 string for bstr, got %T", raw)
+		}
+		b, err := base64.StdEncoding.DecodeString(s)
+		if err != nil {
+			return nil, fmt.Errorf("decode bstr base64: %w", err)
+		}
+		return b, nil
+	case "int":
+		f, ok := raw.(float64)
+		if !ok {
+			return nil, fmt.Errorf("expected number for int, got %T", raw)
+		}
+		// math.MaxInt64 rounds up to 2^63 as a float64, so the bounds are
+		// the powers of two themselves.
+		if f != math.Trunc(f) || f < -0x1p63 || f >= 0x1p63 {
+			return nil, fmt.Errorf("value %v is not a valid int64", raw)
+		}
+		return int64(f), nil
+	case "uint":
+		f, ok := raw.(float64)
+		if !ok {
+			return nil, fmt.Errorf("expected number for uint, got %T", raw)
+		}
+		if f != math.Trunc(f) || f < 0 || f >= 0x1p64 {
+			return nil, fmt.Errorf("value %v is not a valid uint64", raw)
+		}
+		return uint64(f), nil
 	default:
-		return false
+		// "tstr", "bool", schema-less "array"/"map", and any unrecognized
+		// type pass through as-is — CBOR encoding recurses through nested
+		// Go maps/slices correctly on its own.
+		return raw, nil
 	}
+}
+
+// convertMapFields converts each field of m per its declared schema in
+// elementsSchema, recursing through convertElementValue, and enforces that
+// mandatory schema fields (e.g. driving_privileges.elements.vehicle_category_code)
+// are present. Fields with no matching schema entry pass through unchanged.
+func convertMapFields(elementsSchema map[string]ClaimMetadata, m map[string]any) (map[string]any, error) {
+	result := make(map[string]any, len(m))
+	for key, fieldMeta := range elementsSchema {
+		val, present := m[key]
+		if !present || val == nil {
+			if fieldMeta.Mandatory {
+				return nil, fmt.Errorf("missing mandatory field %q", key)
+			}
+			continue
+		}
+		converted, err := convertElementValue(fieldMeta, val)
+		if err != nil {
+			return nil, fmt.Errorf("field %q: %w", key, err)
+		}
+		result[key] = converted
+	}
+	for key, val := range m {
+		if _, declared := elementsSchema[key]; !declared {
+			result[key] = val
+		}
+	}
+	return result, nil
+}
+
+// injectPseudonymSeed generates a fresh pseudonym seed when the issuer is
+// configured for it and the schema declares "pseudonym_seed" as a claim in
+// some namespace but the caller didn't already supply one. This keeps the
+// toggle decoupled from any namespace/doctype: it is driven purely by
+// whether the schema opts in to the claim.
+func (i *Issuer) injectPseudonymSeed(schema *MDDLSchema, doc map[string]any) error {
+	if !i.pseudonymSeed {
+		return nil
+	}
+	if _, present := doc["pseudonym_seed"]; present {
+		return nil
+	}
+	declared := false
+	for _, elements := range schema.Claims {
+		if _, ok := elements["pseudonym_seed"]; ok {
+			declared = true
+			break
+		}
+	}
+	if !declared {
+		return nil
+	}
+
+	// Must stay 32 bytes - zk-cred-longfellow's native PPID witnessing
+	// explicitly validates this ("pseudonym_seed value is not a valid
+	// 32-byte CBOR byte string"), confirmed live: shrinking it (previously
+	// tried at 12 bytes here) is rejected outright by that check, it is not
+	// just a hashing-budget question. The item's overall
+	// IssuerSignedItemBytes size (separately measured against the V8
+	// circuits' ~119-byte per-attribute SHA-256 witnessing ceiling) must be
+	// brought down some other way if it still overflows with a full 32-byte
+	// seed - see this function's git history/PR discussion for the current
+	// state of that investigation.
+	seed := make([]byte, 32)
+	if _, err := rand.Read(seed); err != nil {
+		return fmt.Errorf("failed to generate pseudonym seed: %w", err)
+	}
+	doc["pseudonym_seed"] = seed
+	return nil
 }
 
 // publicKeyToCOSEKey converts a crypto.PublicKey to a COSEKey.
@@ -409,11 +513,29 @@ func NewCOSEKeyFromECDSAPublic(pub *ecdsa.PublicKey) (*COSEKey, error) {
 		return nil, fmt.Errorf("unsupported curve")
 	}
 
+	// COSE_Key EC2 coordinates are fixed-width per curve (RFC 9052 7.1.1);
+	// Bytes() drops a leading zero and would emit a short one.
+	byteLen := (pub.Curve.Params().BitSize + 7) / 8
+
+	// FillBytes PANICS on a coordinate too wide for the destination, and this
+	// key is not always one we generated: ParseDeviceKey builds an
+	// ecdsa.PublicKey straight from CBOR byte strings of any length, with no
+	// width or on-curve check. Refuse it rather than take the process down.
+	if pub.X == nil || pub.Y == nil {
+		return nil, fmt.Errorf("EC public key has no coordinates")
+	}
+	if l := (pub.X.BitLen() + 7) / 8; l > byteLen {
+		return nil, fmt.Errorf("EC X coordinate is %d bytes, wider than the %d-byte %s curve", l, byteLen, pub.Curve.Params().Name)
+	}
+	if l := (pub.Y.BitLen() + 7) / 8; l > byteLen {
+		return nil, fmt.Errorf("EC Y coordinate is %d bytes, wider than the %d-byte %s curve", l, byteLen, pub.Curve.Params().Name)
+	}
+
 	key := &COSEKey{
 		Kty: KeyTypeEC2,
 		Crv: crv,
-		X:   pub.X.Bytes(),
-		Y:   pub.Y.Bytes(),
+		X:   pub.X.FillBytes(make([]byte, byteLen)),
+		Y:   pub.Y.FillBytes(make([]byte, byteLen)),
 	}
 	return key, nil
 }

@@ -1,14 +1,17 @@
 package apiv1
 
 import (
+	"crypto"
 	"crypto/rand"
 	"crypto/rsa"
 	"testing"
 	"time"
 
 	"github.com/SUNET/vc/pkg/cache"
+	"github.com/SUNET/vc/pkg/model"
 	"github.com/SUNET/vc/pkg/openid4vp"
 
+	"github.com/lestrrat-go/jwx/v3/jwk"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -38,24 +41,28 @@ func TestCreateRequestObject(t *testing.T) {
 			expectedResponseMode: "direct_post",
 		},
 		{
-			name:                 "request object with Digital Credentials API enabled",
-			sessionID:            "test-session-dc-1",
-			dcqlQuery:            createTestDCQLForVP(t),
-			nonce:                "test-nonce-dc",
-			dcEnabled:            true,
-			dcResponseMode:       "",
-			expectError:          false,
-			expectedResponseMode: "dc_api.jwt", // Default when DC enabled
+			name:           "request object with Digital Credentials API enabled",
+			sessionID:      "test-session-dc-1",
+			dcqlQuery:      createTestDCQLForVP(t),
+			nonce:          "test-nonce-dc",
+			dcEnabled:      true,
+			dcResponseMode: "",
+			expectError:    false,
+			// Not dc_api.jwt: this request object is served behind the QR
+			// code and the same-device link, where that mode cannot be
+			// answered (SUNET/vc#652). Encryption is preserved.
+			expectedResponseMode: "direct_post.jwt",
 		},
 		{
-			name:                 "request object with custom DC response mode",
-			sessionID:            "test-session-dc-2",
-			dcqlQuery:            createTestDCQLForVP(t),
-			nonce:                "test-nonce-dc2",
-			dcEnabled:            true,
-			dcResponseMode:       "w3c_dc_api.jwt",
-			expectError:          false,
-			expectedResponseMode: "w3c_dc_api.jwt",
+			name:           "request object with custom DC response mode",
+			sessionID:      "test-session-dc-2",
+			dcqlQuery:      createTestDCQLForVP(t),
+			nonce:          "test-nonce-dc2",
+			dcEnabled:      true,
+			dcResponseMode: "w3c_dc_api.jwt",
+			expectError:    false,
+			// A profiled DC API spelling maps the same way, keeping .jwt.
+			expectedResponseMode: "direct_post.jwt",
 		},
 		{
 			name:                 "request object with DC preferred formats",
@@ -65,18 +72,13 @@ func TestCreateRequestObject(t *testing.T) {
 			dcEnabled:            true,
 			dcPreferredFormats:   []string{"vc+sd-jwt", "mso_mdoc"},
 			expectError:          false,
-			expectedResponseMode: "dc_api.jwt", // Default when DC enabled
+			expectedResponseMode: "direct_post.jwt",
 		},
 	}
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			client, _ := CreateTestClientWithMock(nil)
-
-			// Generate RSA key for signing
-			key, err := rsa.GenerateKey(rand.Reader, 2048)
-			require.NoError(t, err)
-			require.NoError(t, client.SetSigningKeyForTesting(key))
+			client := newSigningTestClient(t)
 
 			// Configure Digital Credentials API
 			client.cfg.Verifier.DigitalCredentials.Enable = tt.dcEnabled
@@ -94,7 +96,7 @@ func TestCreateRequestObject(t *testing.T) {
 				}
 			}
 
-			signedJWT, err := client.CreateRequestObject(ctx, tt.sessionID, tt.dcqlQuery, tt.nonce)
+			signedJWT, err := client.CreateRequestObject(ctx, tt.sessionID, tt.dcqlQuery, tt.nonce, nil)
 
 			if tt.expectError {
 				assert.Error(t, err)
@@ -147,14 +149,14 @@ func TestGetRequestObject(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			client, _ := CreateTestClientWithMock(nil)
+			client, _ := CreateTestClientWithMock(t, nil)
 
 			// Setup cache if needed
 			if tt.setupCache {
 				key, err := rsa.GenerateKey(rand.Reader, 2048)
 				require.NoError(t, err)
 				require.NoError(t, client.SetSigningKeyForTesting(key))
-				_, err = client.CreateRequestObject(ctx, tt.sessionID, createTestDCQLForVP(t), "test-nonce")
+				_, err = client.CreateRequestObject(ctx, tt.sessionID, createTestDCQLForVP(t), "test-nonce", nil)
 				require.NoError(t, err)
 			}
 
@@ -217,7 +219,7 @@ func TestHandleDirectPost(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			client, _ := CreateTestClientWithMock(nil)
+			client, _ := CreateTestClientWithMock(t, nil)
 
 			// Setup session if needed
 			if tt.authCtxSetup != nil {
@@ -287,7 +289,7 @@ func TestGetPollStatus(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			client, _ := CreateTestClientWithMock(nil)
+			client, _ := CreateTestClientWithMock(t, nil)
 
 			// Setup session if needed
 			if tt.authCtxSetup != nil {
@@ -369,7 +371,7 @@ func TestExtractAndMapClaimsEmpty(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			client, _ := CreateTestClientWithMock(nil)
+			client, _ := CreateTestClientWithMock(t, nil)
 
 			// Test with nil claims extractor (which is the default for test client)
 			claims, err := client.extractAndMapClaims(ctx, tt.vpToken, "")
@@ -397,7 +399,175 @@ func createTestDBSession(sessionID string) *cache.AuthorizationContext {
 		ResponseType: "code",
 		Scopes:       []string{"openid"},
 		State:        "client-state",
+		// Every session this flow creates carries the query it asked -
+		// Authorize builds one for the requested scopes - and both
+		// direct-post handlers now refuse a response they cannot check
+		// against a request.
+		DCQLQuery: &openid4vp.DCQL{Credentials: []openid4vp.CredentialQuery{{
+			ID:     "pid",
+			Format: openid4vp.FormatSDJWTVC,
+			Meta:   openid4vp.MetaQuery{VCTValues: []string{"urn:eudi:pid:1"}},
+		}}},
 	}
 
 	return authCtx
+}
+
+// TestCreateRequestObject_LegacyJARMParamsAreOptIn covers the escape hatch:
+// a deployment that still has to reach a draft-era wallet can turn the old
+// members back on, and gets both spellings.
+func TestCreateRequestObject_LegacyJARMParamsAreOptIn(t *testing.T) {
+	ctx := t.Context()
+	client := newSigningTestClient(t)
+
+	client.cfg.Verifier.DigitalCredentials.Enable = true
+	if client.cfg.Common == nil {
+		client.cfg.Common = &model.Common{}
+	}
+	client.cfg.Common.OpenID4VPCompat.SendLegacyJARMEncryptionParams = new(true)
+
+	_, err := client.CreateRequestObject(ctx, "session-legacy", createTestDCQLForVP(t), "nonce-legacy", nil)
+	require.NoError(t, err)
+
+	cached, err := client.GetRequestObject(ctx, "session-legacy")
+	require.NoError(t, err)
+	require.NotNil(t, cached.ClientMetadata)
+
+	md := cached.ClientMetadata
+	assert.Equal(t, "ECDH-ES", md.AuthorizationEncryptedResponseALG)
+	assert.Equal(t, "A256GCM", md.AuthorizationEncryptedResponseENC)
+	assert.Equal(t, []string{"A256GCM", "A128GCM"}, md.EncryptedResponseEncValuesSupported,
+		"the 1.0 member stays regardless - the switch adds, it does not replace")
+}
+
+// TestCreateRequestObject_EncryptedModeCarriesAKey covers what an external
+// wallet actually validates. A response_mode ending in .jwt asks the wallet
+// to encrypt its response; this path previously sent client_metadata with
+// only vp_formats_supported, so there was no key to encrypt to and no
+// encryption parameters, and a conformant wallet rejected the request before
+// reading the credential query.
+func TestCreateRequestObject_EncryptedModeCarriesAKey(t *testing.T) {
+	ctx := t.Context()
+	client := newSigningTestClient(t)
+
+	client.cfg.Verifier.DigitalCredentials.Enable = true // response_mode defaults to dc_api.jwt
+
+	_, err := client.CreateRequestObject(ctx, "session-enc", createTestDCQLForVP(t), "nonce-enc", nil)
+	require.NoError(t, err)
+
+	cached, err := client.GetRequestObject(ctx, "session-enc")
+	require.NoError(t, err)
+	require.NotNil(t, cached.ClientMetadata, "client_metadata is required for an encrypted response mode")
+
+	md := cached.ClientMetadata
+	require.NotNil(t, md.JWKS, "the wallet needs a key to encrypt to")
+	require.Len(t, md.JWKS.Keys, 1)
+
+	assert.Equal(t, []string{"A256GCM", "A128GCM"}, md.EncryptedResponseEncValuesSupported,
+		"OpenID4VP 1.0 expects an array under this name")
+
+	// The draft-era pair is absent by default: OpenID4VP 1.0 closed
+	// client_metadata to a fixed set of members, and the OIDF conformance
+	// suite reports these two as unknown parameters (SUNET/vc#650).
+	assert.Empty(t, md.AuthorizationEncryptedResponseALG,
+		"the draft-era alg member must not be sent unless explicitly enabled")
+	assert.Empty(t, md.AuthorizationEncryptedResponseENC,
+		"the draft-era enc member must not be sent unless explicitly enabled")
+
+	// vp_formats_supported is REQUIRED and must be present even though this
+	// deployment never configured preferred_vp_formats.
+	require.NotNil(t, md.VPFormatsSupported, "vp_formats_supported is required")
+
+	// The private half must be findable by the advertised kid, or the wallet
+	// encrypts to a key we cannot decrypt with.
+	kid, ok := md.JWKS.Keys[0].KeyID()
+	require.True(t, ok)
+	_, found := client.cacheService.EphemeralEncryptionKey.Get(ctx, kid)
+	assert.True(t, found, "the ephemeral private key must be retrievable by the advertised kid")
+}
+
+// TestCreateRequestObject_UnencryptedModeSendsNoKey is the other side: with
+// DC API off the response mode is direct_post, which is not encrypted, so
+// there is no reason to mint or advertise a key.
+func TestCreateRequestObject_UnencryptedModeSendsNoKey(t *testing.T) {
+	ctx := t.Context()
+	client := newSigningTestClient(t)
+
+	client.cfg.Verifier.DigitalCredentials.Enable = false
+
+	_, err := client.CreateRequestObject(ctx, "session-plain", createTestDCQLForVP(t), "nonce-plain", nil)
+	require.NoError(t, err)
+
+	cached, err := client.GetRequestObject(ctx, "session-plain")
+	require.NoError(t, err)
+	assert.Equal(t, "direct_post", cached.ResponseMode)
+	if cached.ClientMetadata != nil {
+		assert.Nil(t, cached.ClientMetadata.JWKS)
+		assert.Empty(t, cached.ClientMetadata.EncryptedResponseEncValuesSupported)
+	}
+}
+
+// newSigningTestClient returns a mock-backed client with a signing key
+// installed, which every CreateRequestObject test needs before it can sign a
+// request object.
+func newSigningTestClient(t *testing.T) *Client {
+	t.Helper()
+
+	client, _ := CreateTestClientWithMock(t, nil)
+
+	key, err := rsa.GenerateKey(rand.Reader, 2048)
+	require.NoError(t, err)
+	require.NoError(t, client.SetSigningKeyForTesting(key))
+
+	return client
+}
+
+// TestCreateRequestObject_ReusesTheSessionKey covers a wallet fetching the
+// request object twice. GetOIDCRequestObject rebuilds and re-signs on every
+// call, so regenerating the key would replace the private half under an
+// unchanged kid: a wallet still holding the first request object would
+// encrypt to a public key whose private half no longer exists, and the
+// response would fail to decrypt for no visible reason.
+func TestCreateRequestObject_ReusesTheSessionKey(t *testing.T) {
+	ctx := t.Context()
+	client := newSigningTestClient(t)
+	client.cfg.Verifier.DigitalCredentials.Enable = true
+
+	firstKey := func(t *testing.T, sessionID string) jwk.Key {
+		t.Helper()
+		cached, err := client.GetRequestObject(ctx, sessionID)
+		require.NoError(t, err)
+		require.NotNil(t, cached.ClientMetadata)
+		require.NotNil(t, cached.ClientMetadata.JWKS)
+		require.Len(t, cached.ClientMetadata.JWKS.Keys, 1)
+		return cached.ClientMetadata.JWKS.Keys[0]
+	}
+
+	_, err := client.CreateRequestObject(ctx, "same-session", createTestDCQLForVP(t), "nonce-1", nil)
+	require.NoError(t, err)
+	before := firstKey(t, "same-session")
+
+	// Second fetch of the same session, as a wallet retry or reload would do.
+	_, err = client.CreateRequestObject(ctx, "same-session", createTestDCQLForVP(t), "nonce-2", nil)
+	require.NoError(t, err)
+	after := firstKey(t, "same-session")
+
+	beforeThumb, err := before.Thumbprint(crypto.SHA256)
+	require.NoError(t, err)
+	afterThumb, err := after.Thumbprint(crypto.SHA256)
+	require.NoError(t, err)
+	assert.Equal(t, beforeThumb, afterThumb,
+		"the advertised public key must not change between fetches of the same session")
+
+	// And the private half must still match what is advertised.
+	kid, ok := after.KeyID()
+	require.True(t, ok)
+	priv, found := client.cacheService.EphemeralEncryptionKey.Get(ctx, kid)
+	require.True(t, found)
+	privPub, err := priv.PublicKey()
+	require.NoError(t, err)
+	privThumb, err := privPub.Thumbprint(crypto.SHA256)
+	require.NoError(t, err)
+	assert.Equal(t, afterThumb, privThumb,
+		"the cached private key must be the pair of the advertised public key")
 }

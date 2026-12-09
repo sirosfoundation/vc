@@ -15,6 +15,8 @@ import (
 	"sort"
 	"time"
 
+	"github.com/SUNET/vc/pkg/mdoc/zkcircuit"
+
 	"github.com/fxamacker/cbor/v2"
 )
 
@@ -67,6 +69,10 @@ type MSOBuilder struct {
 	certChain       []*x509.Certificate
 	namespaces      map[string][]MSOIssuerSignedItem
 	digestIDCounter map[string]uint
+	status          *MSOStatus
+	// saltBytes, when non-zero, fixes EVERY element's random salt to
+	// exactly this length - see WithSaltBytes's doc.
+	saltBytes int
 }
 
 // NewMSOBuilder creates a new MSO builder.
@@ -93,6 +99,12 @@ func (b *MSOBuilder) WithValidity(from, until time.Time) *MSOBuilder {
 	return b
 }
 
+// WithStatus embeds a Token Status List reference in the signed MSO.
+func (b *MSOBuilder) WithStatus(uri string, idx uint64) *MSOBuilder {
+	b.status = &MSOStatus{StatusList: &MSOStatusList{Idx: idx, URI: uri}}
+	return b
+}
+
 // WithDeviceKey sets the device key (holder's key).
 func (b *MSOBuilder) WithDeviceKey(key *COSEKey) *MSOBuilder {
 	b.deviceKey = key
@@ -109,10 +121,48 @@ func (b *MSOBuilder) WithSigner(key crypto.Signer, certChain []*x509.Certificate
 	return b
 }
 
+// WithSaltBytes fixes every element's random salt to exactly n bytes,
+// overriding the package's default per-element sizing below. Needed by
+// zk-cred-vega's r12 circuit specifically: its digest-ID extraction
+// hardcodes the byte offset of the digestID/elementValue/elementIdentifier
+// fields on the assumption that `random` is exactly 32 bytes - any other
+// length (including this package's own Longfellow-tuned defaults) silently
+// shifts every field out of position and fails ZK verification with
+// InvalidSumcheckProof, on every claim, for every presentation (found via
+// exactly that failure on a real device). Only set this for a schema that
+// is itself Vega-only: zk-cred-longfellow's circuit has its own, smaller
+// ~119-byte total-item ceiling (see injectPseudonymSeed's doc) that a
+// uniform 32-byte salt can violate for a claim whose value is itself
+// already large (pseudonym_seed's 32-byte seed, notably) - a schema meant
+// to serve both proof systems can't satisfy both constraints on every
+// claim at once and must stay on the default sizing.
+func (b *MSOBuilder) WithSaltBytes(n int) *MSOBuilder {
+	b.saltBytes = n
+	return b
+}
+
 // AddDataElement adds a data element to the MSO.
 func (b *MSOBuilder) AddDataElement(namespace, elementID string, value any) error {
-	// Generate random salt (at least 16 bytes per spec)
-	randomSalt := make([]byte, 32)
+	// LoadMDDLSchema validates ZkSaltBytes on the JSON-loading path, but
+	// MSOBuilder and MDDLSchema are both exported and Issuer.Issue accepts
+	// a schema constructed directly in Go, bypassing that check entirely -
+	// enforce the same invariant here too, at the actual point of use,
+	// rather than trust every caller to have gone through LoadMDDLSchema.
+	if b.saltBytes != 0 && (b.saltBytes < zkcircuit.MinSaltBytes || b.saltBytes > zkcircuit.MaxSaltBytes) {
+		return fmt.Errorf("unsupported salt size %d: must be 0 (default sizing) or within [%d, %d]",
+			b.saltBytes, zkcircuit.MinSaltBytes, zkcircuit.MaxSaltBytes)
+	}
+
+	// Use 8-byte random for pseudonym_seed to keep item within 128-byte circuit limit
+	// Use 16 bytes for all other elements
+	saltSize := 16
+	if elementID == "pseudonym_seed" {
+		saltSize = 8
+	}
+	if b.saltBytes > 0 {
+		saltSize = b.saltBytes
+	}
+	randomSalt := make([]byte, saltSize)
 	if _, err := rand.Read(randomSalt); err != nil {
 		return fmt.Errorf("failed to generate random salt: %w", err)
 	}
@@ -164,52 +214,9 @@ func (b *MSOBuilder) Build() (*COSESign1, map[string][]cbor.Tag, error) {
 	if err != nil {
 		return nil, nil, fmt.Errorf("failed to create CBOR encoder: %w", err)
 	}
-
-	issuerNameSpaces := make(map[string][]cbor.Tag)
-	valueDigests := make(map[string]map[uint][]byte)
-	for namespace, items := range b.namespaces {
-		currentNSTaggedItems := make([]cbor.Tag, 0, len(items))
-		nsValueDigests := make(map[uint][]byte)
-
-		for _, item := range items {
-			// Encode the inner map (MSOIssuerSignedItem)
-			innerEncoded, err := encoder.Marshal(item)
-			if err != nil {
-				return nil, nil, fmt.Errorf("failed to encode item %s: %w", item.ElementID, err)
-			}
-
-			// Wrap in Tag 24
-			wrapper := cbor.Tag{Number: TagEncodedCBOR, Content: innerEncoded}
-			// Encode the WRAPPER itself
-			wrapperEncoded, err := encoder.Marshal(wrapper)
-			if err != nil {
-				return nil, nil, fmt.Errorf("failed to encode wrapper: %w", err)
-			}
-
-			// Save the wrapper for the IssuerSigned structure
-			currentNSTaggedItems = append(currentNSTaggedItems, wrapper)
-
-			// Compute digest of the ENTIRE wrapperEncoded block
-			digest, err := b.computeDigest(wrapperEncoded)
-			if err != nil {
-				return nil, nil, fmt.Errorf("failed to compute digest for %s: %w", item.ElementID, err)
-			}
-			nsValueDigests[item.DigestID] = digest
-		}
-
-		// Store results for this namespace
-		issuerNameSpaces[namespace] = currentNSTaggedItems
-		valueDigests[namespace] = nsValueDigests
-	}
-
-	signedTime := time.Now().UTC().Format(time.RFC3339)
-	validFromStr := b.validFrom.UTC().Format(time.RFC3339)
-	validUntilStr := b.validUntil.UTC().Format(time.RFC3339)
-
-	// Get device key bytes
-	deviceKeyBytes, err := b.deviceKey.Bytes()
+	issuerNameSpaces, valueDigests, err := b.encodeNamespaces(encoder)
 	if err != nil {
-		return nil, nil, fmt.Errorf("failed to encode device key: %w", err)
+		return nil, nil, err
 	}
 
 	mso := map[string]any{
@@ -218,13 +225,12 @@ func (b *MSOBuilder) Build() (*COSESign1, map[string][]cbor.Tag, error) {
 		"docType":         b.docType,
 		"valueDigests":    valueDigests,
 		"deviceKeyInfo": map[string]any{
-			"deviceKey": deviceKeyBytes,
+			"deviceKey": *b.deviceKey,
 		},
-		"validityInfo": map[string]any{
-			"signed":     cbor.Tag{Number: 0, Content: signedTime},
-			"validFrom":  cbor.Tag{Number: 0, Content: validFromStr},
-			"validUntil": cbor.Tag{Number: 0, Content: validUntilStr},
-		},
+		"validityInfo": b.validityInfo(),
+	}
+	if b.status != nil {
+		mso["status"] = b.status
 	}
 
 	// Encode MSO as CBOR
@@ -253,12 +259,59 @@ func (b *MSOBuilder) Build() (*COSESign1, map[string][]cbor.Tag, error) {
 		certDER = append(certDER, cert.Raw)
 	}
 
-	signedMSO, err := Sign1(msoTaggedBytes, b.signerKey, algorithm, certDER, nil)
+	signedMSO, err := Sign1(msoTaggedBytes, b.signerKey, algorithm, certDER, []byte{})
 	if err != nil {
 		return nil, nil, fmt.Errorf("failed to sign MSO: %w", err)
 	}
 
 	return signedMSO, issuerNameSpaces, nil
+}
+
+// validityInfo builds the MSO validityInfo map.
+func (b *MSOBuilder) validityInfo() map[string]any {
+	date := func(t time.Time) cbor.Tag {
+		return cbor.Tag{Number: 0, Content: t.UTC().Format(time.RFC3339)}
+	}
+	return map[string]any{
+		"signed":     date(time.Now()),
+		"validFrom":  date(b.validFrom),
+		"validUntil": date(b.validUntil),
+	}
+}
+
+// encodeNamespaces encodes every data element as a Tag 24 item and digests it.
+func (b *MSOBuilder) encodeNamespaces(encoder *CBOREncoder) (map[string][]cbor.Tag, map[string]map[uint][]byte, error) {
+	issuerNameSpaces := make(map[string][]cbor.Tag)
+	valueDigests := make(map[string]map[uint][]byte)
+	for namespace, items := range b.namespaces {
+		tagged := make([]cbor.Tag, 0, len(items))
+		digests := make(map[uint][]byte)
+
+		for _, item := range items {
+			innerEncoded, err := encoder.Marshal(item)
+			if err != nil {
+				return nil, nil, fmt.Errorf("failed to encode item %s: %w", item.ElementID, err)
+			}
+
+			wrapper := cbor.Tag{Number: TagEncodedCBOR, Content: innerEncoded}
+			wrapperEncoded, err := encoder.Marshal(wrapper)
+			if err != nil {
+				return nil, nil, fmt.Errorf("failed to encode wrapper: %w", err)
+			}
+			tagged = append(tagged, wrapper)
+
+			// The digest covers the entire encoded wrapper.
+			digest, err := b.computeDigest(wrapperEncoded)
+			if err != nil {
+				return nil, nil, fmt.Errorf("failed to compute digest for %s: %w", item.ElementID, err)
+			}
+			digests[item.DigestID] = digest
+		}
+
+		issuerNameSpaces[namespace] = tagged
+		valueDigests[namespace] = digests
+	}
+	return issuerNameSpaces, valueDigests, nil
 }
 
 // computeDigest computes the digest of data using the configured algorithm.

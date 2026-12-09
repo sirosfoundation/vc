@@ -18,6 +18,7 @@ import (
 	"github.com/SUNET/vc/internal/apigw/outbound"
 	"github.com/SUNET/vc/pkg/configuration"
 	"github.com/SUNET/vc/pkg/logger"
+	"github.com/SUNET/vc/pkg/metric"
 	"github.com/SUNET/vc/pkg/model"
 	"github.com/SUNET/vc/pkg/trace"
 )
@@ -52,6 +53,11 @@ func main() {
 	mainLog := log.New("main")
 
 	tracer, err := trace.New(ctx, cfg, serviceName, log)
+	if err != nil {
+		panic(err)
+	}
+
+	meter, err := metric.New(ctx, cfg, serviceName, log)
 	if err != nil {
 		panic(err)
 	}
@@ -91,7 +97,23 @@ func main() {
 		mainLog.Info("EventPublisher disabled in config")
 	}
 
-	apiv1Client, err := apiv1.New(ctx, dbService, cacheService, tracer, cfg, log)
+	// Initialize auth providers (SAML, OIDC) before apiv1: its Selector
+	// knows which providers actually started, and the Authorization
+	// Challenge Endpoint needs that to name the interaction a scope
+	// requires - the same answer /authorize gets from it.
+	authProvidersSvc, err := authproviders.New(ctx, &cfg.APIGW.AuthProviders, cacheService.SAMLSession, cacheService.OIDCRPSession, dbService, cacheService.OIDCRPRenewalLock, mainLog)
+	if err != nil {
+		panic(err)
+	}
+
+	// Initialize data sources (Edu-API, etc.) before apiv1: presentation-based
+	// issuance auth fetches external_api documents itself.
+	dataSourcesSvc, err := datasources.New(ctx, cfg.APIGW.Remotes, cfg.APIGW.DataSources.ExternalAPI, cacheService.Document, mainLog)
+	if err != nil {
+		panic(err)
+	}
+
+	apiv1Client, err := apiv1.New(ctx, dbService, cacheService, authProvidersSvc.Selector(), dataSourcesSvc, tracer, meter, cfg, log)
 	if err != nil {
 		panic(err)
 	}
@@ -99,19 +121,7 @@ func main() {
 	// Start background refresher for signed metadata (issuer-signed, cached with 1h TTL)
 	apiv1Client.StartSignedMetadataRefresher(ctx)
 
-	// Initialize auth providers (SAML, OIDC)
-	authProvidersSvc, err := authproviders.New(ctx, &cfg.APIGW.AuthProviders, cacheService.SAMLSession, cacheService.OIDCRPSession, dbService, mainLog)
-	if err != nil {
-		panic(err)
-	}
-
-	// Initialize data sources (Edu-API, etc.)
-	dataSourcesSvc, err := datasources.New(ctx, cfg.APIGW.Remotes, cacheService.Document, mainLog)
-	if err != nil {
-		panic(err)
-	}
-
-	httpService, err := httpserver.New(ctx, cfg, apiv1Client, tracer, eventPublisher, authProvidersSvc, dataSourcesSvc, cacheService, log)
+	httpService, err := httpserver.New(ctx, cfg, apiv1Client, tracer, eventPublisher, authProvidersSvc, dataSourcesSvc, cacheService, meter.HTTPHandler(), log)
 	services["httpService"] = httpService
 	if err != nil {
 		panic(err)
@@ -141,6 +151,10 @@ func main() {
 
 	if err := tracer.Shutdown(ctx); err != nil {
 		mainLog.Error(err, "Tracer shutdown")
+	}
+
+	if err := meter.Shutdown(ctx); err != nil {
+		mainLog.Error(err, "Meter shutdown")
 	}
 
 	wg.Wait() // Block here until are workers are done

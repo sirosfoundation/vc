@@ -3,9 +3,12 @@ package apiv1
 import (
 	"context"
 	"fmt"
+	"maps"
 	"net/url"
+	"slices"
 
 	"github.com/SUNET/vc/pkg/cache"
+	"github.com/SUNET/vc/pkg/mdoc"
 	"github.com/SUNET/vc/pkg/model"
 	"github.com/SUNET/vc/pkg/sdjwtvc"
 	"github.com/SUNET/vc/pkg/vcclient"
@@ -71,7 +74,9 @@ func (c *Client) UserLookup(ctx context.Context, req *vcclient.UserLookupRequest
 		return nil, err
 	}
 
-	c.log.Debug("UserLookup", "auth", authorizationContext)
+	// The context carries tokens and verified claims: log named fields only.
+	c.log.Debug("UserLookup", "session_id", authorizationContext.SessionID,
+		"status", authorizationContext.Status, "scopes", authorizationContext.Scopes)
 
 	redirectResult, err := buildAuthorizationRedirectURL(authorizationContext.WalletURI, authorizationContext.Code, authorizationContext.State, c.cfg.APIGW.PublicURL)
 	if err != nil {
@@ -81,6 +86,7 @@ func (c *Client) UserLookup(ctx context.Context, req *vcclient.UserLookupRequest
 
 	var svgTemplateClaims map[string]sdjwtvc.SVGValue
 	var presentationClaims map[string]any
+	var credentialDisplay *vcclient.CredentialDisplay
 	var doc *model.CompleteDocument
 
 	switch req.AuthProvider {
@@ -104,7 +110,9 @@ func (c *Client) UserLookup(ctx context.Context, req *vcclient.UserLookupRequest
 			c.log.Error(err, "no usable document in cache")
 			return nil, err
 		}
-		c.log.Debug("userLookup", "authenticSource", doc.Meta.AuthenticSource, "docs", docs)
+		// Documents are the holder's data: log their count and scopes.
+		c.log.Debug("userLookup", "authenticSource", doc.Meta.AuthenticSource,
+			"document_count", len(docs), "scopes", slices.Sorted(maps.Keys(docs)))
 
 	case model.AuthProviderSAML, model.AuthProviderOIDC:
 		// For SAML/OIDC, documents are stored in the VCI session cache by the
@@ -137,8 +145,28 @@ func (c *Client) UserLookup(ctx context.Context, req *vcclient.UserLookupRequest
 		doc.DocumentData[k] = normalizeBSONValue(v)
 	}
 
-	presentationClaims = req.VCTM.Presentation(doc.DocumentData)
-	svgTemplateClaims = req.VCTM.SVGValues(doc.DocumentData)
+	// req.VCTM is nil for mso_mdoc scopes (GetVCTMFromScope only returns a
+	// VCTM for sd-jwt-based credentials) - use the MDDL schema's own
+	// Presentation/SVGValues instead.
+	switch {
+	case req.VCTM != nil:
+		presentationClaims = req.VCTM.Presentation(doc.DocumentData)
+		svgTemplateClaims = req.VCTM.SVGValues(doc.DocumentData)
+		credentialDisplay = vctmCredentialDisplay(req.VCTM, c.cfg.APIGW.Delivery.CredentialOffers.IssuerURL, req.Locales, req.RejectedLocales)
+	case req.MDDL != nil:
+		presentationClaims = req.MDDL.Presentation(doc.DocumentData)
+		// mdoc.SVGValue mirrors sdjwtvc.SVGValue field-for-field but is a
+		// distinct type (keeps pkg/mdoc decoupled from pkg/sdjwtvc); convert
+		// into the wire type UserLookupReply.SVGTemplateClaims already commits to.
+		credentialDisplay = mddlCredentialDisplay(req.MDDL, c.cfg.APIGW.Delivery.CredentialOffers.IssuerURL, req.Locales, req.RejectedLocales)
+		mdocSVGValues := req.MDDL.SVGValues(doc.DocumentData)
+		if len(mdocSVGValues) > 0 {
+			svgTemplateClaims = make(map[string]sdjwtvc.SVGValue, len(mdocSVGValues))
+			for svgID, v := range mdocSVGValues {
+				svgTemplateClaims[svgID] = sdjwtvc.SVGValue{Label: v.Label, Value: v.Value}
+			}
+		}
+	}
 
 	if svgTemplateClaims == nil {
 		svgTemplateClaims = map[string]sdjwtvc.SVGValue{}
@@ -158,6 +186,7 @@ func (c *Client) UserLookup(ctx context.Context, req *vcclient.UserLookupRequest
 		SVGTemplateClaims:  svgTemplateClaims,
 		PresentationClaims: presentationClaims,
 		RedirectURL:        redirectResult,
+		CredentialDisplay:  credentialDisplay,
 	}
 
 	return reply, nil
@@ -180,6 +209,8 @@ func firstDocument(docs map[string]*model.CompleteDocument) (*model.CompleteDocu
 // nested documents with plain Go type assertions.
 // The MongoDB driver v2 decodes nested BSON documents inside any-typed fields
 // as bson.D rather than map[string]any.
+// It returns new maps and slices and never writes into v, which a cache can
+// share between requests.
 func normalizeBSONValue(v any) any {
 	switch val := v.(type) {
 	case bson.D:
@@ -189,15 +220,17 @@ func normalizeBSONValue(v any) any {
 		}
 		return m
 	case map[string]any:
+		m := make(map[string]any, len(val))
 		for k, elem := range val {
-			val[k] = normalizeBSONValue(elem)
+			m[k] = normalizeBSONValue(elem)
 		}
-		return val
+		return m
 	case []any:
+		s := make([]any, len(val))
 		for i, elem := range val {
-			val[i] = normalizeBSONValue(elem)
+			s[i] = normalizeBSONValue(elem)
 		}
-		return val
+		return s
 	case bson.A:
 		m := make([]any, len(val))
 		for i, elem := range val {
@@ -226,4 +259,55 @@ func buildAuthorizationRedirectURL(walletURI, code, state, issuer string) (strin
 	q.Set("iss", issuer)
 	redirectURL.RawQuery = q.Encode()
 	return redirectURL.String(), nil
+}
+
+// vctmCredentialDisplay resolves what the consent page shows above the
+// claims for an SD-JWT VC scope.
+//
+// Display wins over the top-level Name/Description where it is present.
+// SD-JWT VC says the top-level pair is for DEVELOPERS and the Display entry
+// carries the end-user wording, and the consent page is the most end-user
+// facing surface there is. Which Display entry is the holder's, by their
+// accepted languages rather than by document order - see displayForLocales.
+func vctmCredentialDisplay(vctm *sdjwtvc.VCTM, issuerURL string, locales, rejected []string) *vcclient.CredentialDisplay {
+	if vctm == nil {
+		return nil
+	}
+	display := &vcclient.CredentialDisplay{
+		Name:        vctm.Name,
+		Description: vctm.Description,
+		VCT:         vctm.VCT,
+		Issuer:      issuerURL,
+	}
+	if i := displayForLocales(vctm.Display, locales, rejected, func(d sdjwtvc.VCTMDisplay) string { return d.Locale }); i >= 0 {
+		// Each field falls back independently: a Display entry with a name
+		// and no description should not blank out a description the
+		// top-level metadata does have.
+		if vctm.Display[i].Name != "" {
+			display.Name = vctm.Display[i].Name
+		}
+		if vctm.Display[i].Description != "" {
+			display.Description = vctm.Display[i].Description
+		}
+	}
+	return display
+}
+
+// mddlCredentialDisplay is vctmCredentialDisplay for an mso_mdoc scope.
+//
+// An MDDL schema has no top-level name, so Display is the only source and
+// there is nothing to fall back to. The doctype stands in for the vct.
+func mddlCredentialDisplay(mddl *mdoc.MDDLSchema, issuerURL string, locales, rejected []string) *vcclient.CredentialDisplay {
+	if mddl == nil {
+		return nil
+	}
+	display := &vcclient.CredentialDisplay{
+		VCT:    mddl.DocType,
+		Issuer: issuerURL,
+	}
+	if i := displayForLocales(mddl.Display, locales, rejected, func(d mdoc.DisplayProperties) string { return d.Locale }); i >= 0 {
+		display.Name = mddl.Display[i].Name
+		display.Description = mddl.Display[i].Description
+	}
+	return display
 }

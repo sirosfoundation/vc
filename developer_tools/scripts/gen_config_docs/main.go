@@ -16,14 +16,23 @@ import (
 	"path/filepath"
 	"reflect"
 	"regexp"
+	"slices"
 	"strings"
-	"time"
 	"unicode"
 
 	"github.com/iancoleman/strcase"
 )
 
 // ---- Data types ----
+
+// DocConstraint represents a struct-level validation rule parsed from
+// "// doc:constraint ..." comments in validate.go.
+type DocConstraint struct {
+	Name        string
+	Struct      string
+	Applies     []string // Go field names
+	Description string
+}
 
 type TagInfo struct {
 	YAMLName    string
@@ -81,18 +90,23 @@ type TableRow struct {
 // ---- Type registry ----
 
 type TypeRegistry struct {
-	types        map[string]*StructDef
-	mapAliases   map[string]string // named map type -> map value type name
-	sliceAliases map[string]string // named slice type -> element type name (e.g. "RedirectURIs" -> "string")
-	fset         *token.FileSet
+	types         map[string]*StructDef
+	mapAliases    map[string]string   // named map type -> map value type name
+	sliceAliases  map[string]string   // named slice type -> element type name (e.g. "RedirectURIs" -> "string")
+	scalarAliases map[string]string   // named scalar type -> underlying type (e.g. "BindingEnforcement" -> "string")
+	enumValues    map[string][]string // named type -> ordered list of const values (e.g. "BindingEnforcement" -> ["enforce", "warn", "disabled"])
+	instances     []genericInstance   // aliases of generic struct instantiations, registered once their package is parsed
+	fset          *token.FileSet
 }
 
 func NewTypeRegistry() *TypeRegistry {
 	return &TypeRegistry{
-		types:        make(map[string]*StructDef),
-		mapAliases:   make(map[string]string),
-		sliceAliases: make(map[string]string),
-		fset:         token.NewFileSet(),
+		types:         make(map[string]*StructDef),
+		mapAliases:    make(map[string]string),
+		sliceAliases:  make(map[string]string),
+		scalarAliases: make(map[string]string),
+		enumValues:    make(map[string][]string),
+		fset:          token.NewFileSet(),
 	}
 }
 
@@ -106,12 +120,34 @@ func (r *TypeRegistry) ParseDir(dir string) error {
 	for pkgName, pkg := range pkgs {
 		for _, file := range pkg.Files {
 			r.extractStructs(file, pkgName)
+			r.extractEnumConsts(file)
+		}
+	}
+	return r.resolveInstances()
+}
+
+func (r *TypeRegistry) Lookup(name string) *StructDef {
+	if def, ok := r.types[name]; ok {
+		return def
+	}
+	if idx := strings.LastIndex(name, "."); idx >= 0 {
+		simple := name[idx+1:]
+		if def, ok := r.types[simple]; ok {
+			return def
 		}
 	}
 	return nil
 }
 
-func (r *TypeRegistry) Lookup(name string) *StructDef {
+// LookupInPkg resolves a type name preferring the given package.
+// This avoids collisions when different packages define structs with the same name.
+func (r *TypeRegistry) LookupInPkg(name, pkgName string) *StructDef {
+	// Try package-qualified name first to avoid cross-package collisions
+	if pkgName != "" {
+		if def, ok := r.types[pkgName+"."+name]; ok {
+			return def
+		}
+	}
 	if def, ok := r.types[name]; ok {
 		return def
 	}
@@ -131,39 +167,146 @@ func (r *TypeRegistry) extractStructs(file *ast.File, pkgName string) {
 			continue
 		}
 		for _, spec := range genDecl.Specs {
-			ts := spec.(*ast.TypeSpec)
+			r.extractType(spec.(*ast.TypeSpec), genDecl, pkgName)
+		}
+	}
+}
 
-			// Handle struct types
-			if st, ok := ts.Type.(*ast.StructType); ok {
-				doc := ""
-				if ts.Doc != nil {
-					doc = commentText(ts.Doc)
-				} else if genDecl.Doc != nil {
-					doc = commentText(genDecl.Doc)
-				}
-				def := &StructDef{Name: ts.Name.Name, Doc: doc, PkgName: pkgName}
-				r.parseFields(st, def, pkgName)
-				r.types[ts.Name.Name] = def
-				r.types[pkgName+"."+ts.Name.Name] = def
+// extractType records one type declaration by its kind.
+func (r *TypeRegistry) extractType(ts *ast.TypeSpec, genDecl *ast.GenDecl, pkgName string) {
+	if generic := instantiatedGeneric(ts); generic != "" {
+		r.instances = append(r.instances, genericInstance{name: ts.Name.Name, generic: generic, doc: typeDoc(ts, genDecl), pkgName: pkgName})
+		return
+	}
+	switch t := ts.Type.(type) {
+	case *ast.StructType:
+		def := &StructDef{Name: ts.Name.Name, Doc: typeDoc(ts, genDecl), PkgName: pkgName}
+		r.parseFields(t, def, pkgName)
+		r.register(def)
+	case *ast.MapType:
+		// A named map type (e.g., type Clients map[string]*Client)
+		if valName := resolveTypeName(t.Value); valName != "" {
+			// Store package-qualified value type name so we resolve the correct struct
+			qualifiedValName := pkgName + "." + valName
+			r.mapAliases[ts.Name.Name] = qualifiedValName
+			r.mapAliases[pkgName+"."+ts.Name.Name] = qualifiedValName
+		}
+	case *ast.ArrayType:
+		// A named slice type (e.g., type RedirectURIs []string)
+		elemName := typeExprStr(t.Elt)
+		r.sliceAliases[ts.Name.Name] = elemName
+		r.sliceAliases[pkgName+"."+ts.Name.Name] = elemName
+	case *ast.Ident:
+		// A named scalar type (e.g., type BindingEnforcement string)
+		if t.Name == "string" {
+			r.scalarAliases[ts.Name.Name] = "string"
+			r.scalarAliases[pkgName+"."+ts.Name.Name] = "string"
+		}
+	}
+}
+
+// typeDoc is the doc comment of a type declaration, or of its group.
+func typeDoc(ts *ast.TypeSpec, genDecl *ast.GenDecl) string {
+	switch {
+	case ts.Doc != nil:
+		return commentText(ts.Doc)
+	case genDecl.Doc != nil:
+		return commentText(genDecl.Doc)
+	}
+	return ""
+}
+
+// register records a struct under its pkg-qualified name, and under its
+// simple name until another package uses that name.
+//
+// A cross-package collision collapses the simple-name entry to a nil
+// sentinel. A sentinel (rather than a delete) is sticky: a third package
+// with the same identifier cannot reclaim the simple name after two prior
+// packages collided and erased it, which would make the lookup silently
+// resolve to that latecomer.
+func (r *TypeRegistry) register(def *StructDef) {
+	if existing, present := r.types[def.Name]; present {
+		if existing != nil && existing.PkgName != def.PkgName {
+			r.types[def.Name] = nil
+		}
+	} else {
+		r.types[def.Name] = def
+	}
+	r.types[def.PkgName+"."+def.Name] = def
+}
+
+// genericInstance is an alias of a generic struct's instantiation,
+// type A = G[T].
+type genericInstance struct {
+	name    string
+	generic string
+	doc     string
+	pkgName string
+}
+
+// instantiatedGeneric returns G for an alias type A = G[T] of a generic
+// type of the same package.
+func instantiatedGeneric(ts *ast.TypeSpec) string {
+	if !ts.Assign.IsValid() {
+		return ""
+	}
+	var base ast.Expr
+	switch t := ts.Type.(type) {
+	case *ast.IndexExpr:
+		base = t.X
+	case *ast.IndexListExpr:
+		base = t.X
+	default:
+		return ""
+	}
+	if ident, ok := base.(*ast.Ident); ok {
+		return ident.Name
+	}
+	return ""
+}
+
+// resolveInstances registers each alias of a generic struct's
+// instantiation as a struct with the alias's name and doc and the generic
+// struct's fields.
+func (r *TypeRegistry) resolveInstances() error {
+	for _, inst := range r.instances {
+		generic := r.types[inst.pkgName+"."+inst.generic]
+		if generic == nil {
+			return fmt.Errorf("%s.%s instantiates %s, which is no struct of its package", inst.pkgName, inst.name, inst.generic)
+		}
+		r.register(&StructDef{Name: inst.name, Doc: inst.doc, Fields: generic.Fields, PkgName: inst.pkgName})
+	}
+	r.instances = nil
+	return nil
+}
+
+// extractEnumConsts extracts typed string constants for enum display.
+// For example: const BindingEnforcementEnforce BindingEnforcement = "enforce"
+func (r *TypeRegistry) extractEnumConsts(file *ast.File) {
+	for _, decl := range file.Decls {
+		genDecl, ok := decl.(*ast.GenDecl)
+		if !ok || genDecl.Tok != token.CONST {
+			continue
+		}
+		for _, spec := range genDecl.Specs {
+			vs, ok := spec.(*ast.ValueSpec)
+			if !ok || vs.Type == nil {
 				continue
 			}
-
-			// Handle named map types (e.g., type Clients map[string]*Client)
-			if mt, ok := ts.Type.(*ast.MapType); ok {
-				valName := resolveTypeName(mt.Value)
-				if valName != "" {
-					// Store package-qualified value type name so we resolve the correct struct
-					qualifiedValName := pkgName + "." + valName
-					r.mapAliases[ts.Name.Name] = qualifiedValName
-					r.mapAliases[pkgName+"."+ts.Name.Name] = qualifiedValName
-				}
+			typeName := typeExprStr(vs.Type)
+			// Only collect if this is a known string scalar alias
+			if _, isStringAlias := r.scalarAliases[typeName]; !isStringAlias {
+				continue
 			}
-
-			// Handle named slice types (e.g., type RedirectURIs []string)
-			if at, ok := ts.Type.(*ast.ArrayType); ok {
-				elemName := typeExprStr(at.Elt)
-				r.sliceAliases[ts.Name.Name] = elemName
-				r.sliceAliases[pkgName+"."+ts.Name.Name] = elemName
+			// Extract the string literal value
+			for _, val := range vs.Values {
+				lit, ok := val.(*ast.BasicLit)
+				if !ok || lit.Kind != token.STRING {
+					continue
+				}
+				// Unquote the string literal
+				s := strings.Trim(lit.Value, "\"")
+				r.enumValues[typeName] = append(r.enumValues[typeName], s)
 			}
 		}
 	}
@@ -182,6 +325,27 @@ func (r *TypeRegistry) LookupMapValueType(name string) *StructDef {
 		return nil
 	}
 	return r.Lookup(valName)
+}
+
+// LookupMapValueTypeInPkg is like LookupMapValueType but prefers the given package.
+func (r *TypeRegistry) LookupMapValueTypeInPkg(name, pkgName string) *StructDef {
+	var valName string
+	var ok bool
+	if pkgName != "" {
+		valName, ok = r.mapAliases[pkgName+"."+name]
+	}
+	if !ok {
+		valName, ok = r.mapAliases[name]
+	}
+	if !ok {
+		if idx := strings.LastIndex(name, "."); idx >= 0 {
+			valName, ok = r.mapAliases[name[idx+1:]]
+		}
+	}
+	if !ok {
+		return nil
+	}
+	return r.LookupInPkg(valName, pkgName)
 }
 
 func (r *TypeRegistry) parseFields(st *ast.StructType, def *StructDef, pkgName string) {
@@ -274,6 +438,12 @@ func resolveTypeName(expr ast.Expr) string {
 	case *ast.StarExpr:
 		return resolveTypeName(t.X)
 	case *ast.SelectorExpr:
+		// Preserve the package qualifier (e.g. "pubsub.Config") so
+		// LookupInPkg can resolve to the correct package rather than
+		// silently fall back to a same-named type in another package.
+		if pkgIdent, ok := t.X.(*ast.Ident); ok {
+			return pkgIdent.Name + "." + t.Sel.Name
+		}
 		return t.Sel.Name
 	default:
 		return ""
@@ -333,6 +503,13 @@ func (r *TypeRegistry) displayType(expr ast.Expr) string {
 				}
 				return "`array`"
 			}
+			// Resolve named scalar aliases (e.g. BindingEnforcement -> string)
+			if underlying, ok := r.scalarAliases[t.Name]; ok {
+				if vals, hasEnum := r.enumValues[t.Name]; hasEnum && len(vals) > 0 {
+					return "`" + underlying + "` (" + strings.Join(vals, `\|`) + ")"
+				}
+				return "`" + underlying + "`"
+			}
 			return "`object`"
 		}
 	case *ast.StarExpr:
@@ -366,39 +543,150 @@ func determineRequired(tag TagInfo) string {
 		return "No"
 	}
 
-	if strings.Contains(v, "required_if=Enable true") {
-		// Check for excluded_with to annotate mutual exclusivity
-		reExcluded := regexp.MustCompile(`excluded_with=(\w+)`)
-		if m := reExcluded.FindStringSubmatch(v); len(m) > 1 {
-			return fmt.Sprintf("Yes (if enabled; mutually exclusive with %s)", camelToSnake(m[1]))
-		}
-		return "Yes (if enabled)"
-	}
-	re := regexp.MustCompile(`required_without=(\w+)`)
-	if m := re.FindStringSubmatch(v); len(m) > 1 {
-		reExcluded := regexp.MustCompile(`excluded_with=(\w+)`)
-		if m2 := reExcluded.FindStringSubmatch(v); len(m2) > 1 {
-			return fmt.Sprintf("Yes (if %s not set; mutually exclusive)", camelToSnake(m[1]))
-		}
-		return fmt.Sprintf("Yes (if %s not set)", camelToSnake(m[1]))
-	}
+	// Split validation rules on comma, stopping at "dive" (everything after
+	// dive applies to collection elements, not the field itself).
+	var rules []string
 	for r := range strings.SplitSeq(v, ",") {
 		r = strings.TrimSpace(r)
+		if r == "dive" {
+			break
+		}
+		rules = append(rules, r)
+	}
+
+	reExcluded := regexp.MustCompile(`excluded_with=(\w+)`)
+
+	for _, r := range rules {
+		// required_if=Field value [Field2 value2 ...]
+		if after, ok := strings.CutPrefix(r, "required_if="); ok {
+			parts := strings.Fields(after)
+			var conditions []string
+			for i := 0; i+1 < len(parts); i += 2 {
+				field := camelToSnake(parts[i])
+				val := parts[i+1]
+				if field == "enable" && val == "true" {
+					conditions = append(conditions, "enabled")
+				} else {
+					conditions = append(conditions, fmt.Sprintf("%s is \"%s\"", field, val))
+				}
+			}
+			cond := strings.Join(conditions, " and ")
+			if tag.Default != "" {
+				return "No"
+			}
+			if m := reExcluded.FindStringSubmatch(v); len(m) > 1 {
+				return fmt.Sprintf("Yes (if %s; mutually exclusive with %s)", cond, camelToSnake(m[1]))
+			}
+			return fmt.Sprintf("Yes (if %s)", cond)
+		}
+
+		// required_without_all=Field1 Field2 ...
+		if after, ok := strings.CutPrefix(r, "required_without_all="); ok {
+			parts := strings.Fields(after)
+			names := make([]string, len(parts))
+			for i, p := range parts {
+				names[i] = camelToSnake(p)
+			}
+			return fmt.Sprintf("Yes (if none of %s set)", strings.Join(names, ", "))
+		}
+
+		// required_without=Field
+		if after, ok := strings.CutPrefix(r, "required_without="); ok {
+			parts := strings.Fields(after)
+			if len(parts) > 0 {
+				field := camelToSnake(parts[0])
+				if m := reExcluded.FindStringSubmatch(v); len(m) > 1 {
+					return fmt.Sprintf("Yes (if %s not set; mutually exclusive)", field)
+				}
+				return fmt.Sprintf("Yes (if %s not set)", field)
+			}
+		}
+
+		// required_with=Field
+		if after, ok := strings.CutPrefix(r, "required_with="); ok {
+			parts := strings.Fields(after)
+			if len(parts) > 0 {
+				field := camelToSnake(parts[0])
+				if tag.Default != "" {
+					return "No"
+				}
+				return fmt.Sprintf("Yes (if %s set)", field)
+			}
+		}
+
+		// required_unless=Field value [Field2 value2 ...]
+		if after, ok := strings.CutPrefix(r, "required_unless="); ok {
+			parts := strings.Fields(after)
+			var conditions []string
+			for i := 0; i+1 < len(parts); i += 2 {
+				field := camelToSnake(parts[i])
+				val := parts[i+1]
+				conditions = append(conditions, fmt.Sprintf("%s is \"%s\"", field, val))
+			}
+			return fmt.Sprintf("Yes (unless %s)", strings.Join(conditions, " or "))
+		}
+
+		// bare required
 		if r == "required" {
-			// If a default value is provided, the field is not required from
-			// the end-user's perspective since the default will be used.
 			if tag.Default != "" {
 				return "No"
 			}
 			return "Yes"
 		}
 	}
+
 	// Standalone excluded_with without a required_* tag
-	reExcluded := regexp.MustCompile(`excluded_with=(\w+)`)
 	if m := reExcluded.FindStringSubmatch(v); len(m) > 1 {
 		return fmt.Sprintf("No (mutually exclusive with %s)", camelToSnake(m[1]))
 	}
 	return "No"
+}
+
+// parseDocConstraints reads a Go source file and extracts structured
+// "// doc:constraint" comments. Format:
+//
+//	// doc:constraint name="<id>" struct="<GoType>" applies="<Field1>,<Field2>" description="<text>"
+func parseDocConstraints(path string) ([]DocConstraint, error) {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return nil, err
+	}
+	re := regexp.MustCompile(`//\s*doc:constraint\s+(.+)`)
+	kvRe := regexp.MustCompile(`(\w+)="([^"]*)"`)
+	var constraints []DocConstraint
+	for line := range strings.SplitSeq(string(data), "\n") {
+		m := re.FindStringSubmatch(strings.TrimSpace(line))
+		if m == nil {
+			continue
+		}
+		kvs := kvRe.FindAllStringSubmatch(m[1], -1)
+		c := DocConstraint{}
+		for _, kv := range kvs {
+			switch kv[1] {
+			case "name":
+				c.Name = kv[2]
+			case "struct":
+				c.Struct = kv[2]
+			case "applies":
+				c.Applies = strings.Split(kv[2], ",")
+			case "description":
+				c.Description = kv[2]
+			}
+		}
+		if c.Name != "" && c.Struct != "" {
+			constraints = append(constraints, c)
+		}
+	}
+	return constraints, nil
+}
+
+// buildConstraintsByType groups constraints by struct name for inline rendering.
+func buildConstraintsByType(constraints []DocConstraint) map[string][]DocConstraint {
+	idx := make(map[string][]DocConstraint)
+	for _, c := range constraints {
+		idx[c.Struct] = append(idx[c.Struct], c)
+	}
+	return idx
 }
 
 func formatDefault(tag TagInfo) string {
@@ -482,13 +770,23 @@ func cleanFieldDesc(line, goName string) string {
 	return line
 }
 
+// fenceEdge handles a ``` line and the blank lines gofmt insists on putting
+// just inside it. Those blanks are the Go comment's punctuation, not the
+// example's, so they are dropped rather than rendered inside the block.
+func fenceEdge(extra []string, opening bool) []string {
+	if !opening && len(extra) > 0 && extra[len(extra)-1] == "" {
+		extra = extra[:len(extra)-1]
+	}
+	return extra
+}
+
+// structDescription renders a struct's doc comment as the section preamble.
 func structDescription(def *StructDef) string {
 	if def == nil || def.Doc == "" {
 		return ""
 	}
-	lines := strings.Split(def.Doc, "\n")
-	first := strings.TrimSpace(lines[0])
-	cleaned := cleanFieldDesc(first, def.Name)
+	summary, rest := docSummary(def.Doc)
+	cleaned := cleanFieldDesc(summary, def.Name)
 	if cleaned == "" {
 		return ""
 	}
@@ -496,47 +794,92 @@ func structDescription(def *StructDef) string {
 	if !strings.HasSuffix(cleaned, ".") {
 		cleaned += "."
 	}
-	var extra []string
-	pastBlank := false
-	for _, l := range lines[1:] {
-		l = strings.TrimSpace(l)
-		if l == "" {
-			pastBlank = true
-			if len(extra) > 0 {
-				extra = append(extra, "")
-			}
-			continue
-		}
-		if pastBlank || len(extra) > 0 {
-			extra = append(extra, l)
-		}
-	}
-	if len(extra) > 0 {
-		cleaned += "\n\n" + strings.Join(extra, "\n")
+	if body := docBody(rest); body != "" {
+		cleaned += "\n\n" + body
 	}
 	return cleaned
 }
 
+// structDescriptionExtra renders a struct's doc comment after its first
+// sentence.
 func structDescriptionExtra(def *StructDef) string {
 	if def == nil || def.Doc == "" {
 		return ""
 	}
-	lines := strings.Split(def.Doc, "\n")
-	if len(lines) <= 1 {
-		return ""
+	_, rest := docSummary(def.Doc)
+	return docBody(rest)
+}
+
+// docSummary splits a doc comment into its first sentence and the lines
+// after it. The sentence ends where go/doc's Synopsis ends it: at a period
+// followed by white space and not preceded by exactly one capital letter, or
+// at the end of the first paragraph. The sentence can wrap over several lines.
+func docSummary(doc string) (string, []string) {
+	lines := strings.Split(doc, "\n")
+	end := slices.IndexFunc(lines, func(line string) bool {
+		trimmed := strings.TrimSpace(line)
+		return trimmed == "" || strings.HasPrefix(trimmed, "```")
+	})
+	if end < 0 {
+		end = len(lines)
 	}
-	var extra []string
-	for _, l := range lines[1:] {
-		l = strings.TrimSpace(l)
+	paragraph := strings.Join(lines[:end], "\n")
+	cut := firstSentenceEnd(paragraph)
+	rest := lines[end:]
+	if tail := strings.TrimSpace(paragraph[cut:]); tail != "" {
+		rest = append(strings.Split(tail, "\n"), rest...)
+	}
+	return strings.Join(strings.Fields(paragraph[:cut]), " "), rest
+}
+
+// firstSentenceEnd returns the index in s where its first sentence ends.
+func firstSentenceEnd(s string) int {
+	var ppp, pp, p rune
+	for i, q := range s {
+		initial := unicode.IsUpper(pp) && !unicode.IsUpper(ppp)
+		if unicode.IsSpace(q) && p == '.' && !initial {
+			return i
+		}
+		ppp, pp, p = pp, p, q
+	}
+	return len(s)
+}
+
+// docBody renders doc comment lines as markdown. Lines reflow, EXCEPT inside
+// a ``` fenced block, where the indentation is the content - a YAML example
+// flattened to column zero is not an example of anything. See
+// IssuancePolicy, whose policy has to be shown as rules and query_template
+// together to be a configuration at all.
+func docBody(lines []string) string {
+	var body []string
+	inFence, skipBlank := false, false
+	for _, raw := range lines {
+		l := strings.TrimSpace(raw)
+		// Go doc comments indent an example by one tab; that tab is the
+		// comment's, not the example's.
+		if strings.HasPrefix(l, "```") {
+			inFence = !inFence
+			body = append(fenceEdge(body, inFence), l)
+			skipBlank = inFence
+			continue
+		}
+		if inFence {
+			if skipBlank && l == "" {
+				continue
+			}
+			skipBlank = false
+			body = append(body, strings.TrimPrefix(raw, "\t"))
+			continue
+		}
 		if l == "" {
-			if len(extra) > 0 {
-				extra = append(extra, "")
+			if len(body) > 0 {
+				body = append(body, "")
 			}
 			continue
 		}
-		extra = append(extra, l)
+		body = append(body, l)
 	}
-	return strings.TrimSpace(strings.Join(extra, "\n"))
+	return strings.TrimSpace(strings.Join(body, "\n"))
 }
 
 // knownTerms maps Go identifier fragments to their desired snake_case output.
@@ -547,6 +890,7 @@ var knownTerms = []struct {
 	match string
 	snake string
 }{
+	{"MariaDB", "mariadb"},
 	{"PKCS11", "pkcs11"},
 	{"JWKS", "jwks"},
 	{"OIDC", "oidc"},
@@ -663,6 +1007,9 @@ var documented = map[string]bool{}
 // so additional paths can be appended.
 var subsByType = map[string]*SubSection{}
 
+// constraintsByType maps Go struct name to its doc constraints (for inline rendering).
+var constraintsByType map[string][]DocConstraint
+
 func buildDocument(reg *TypeRegistry) []*DocSection {
 	cfg := reg.Lookup("Cfg")
 	if cfg == nil {
@@ -673,7 +1020,7 @@ func buildDocument(reg *TypeRegistry) []*DocSection {
 		if field.Tag.YAMLName == "" || field.Tag.YAMLName == "-" {
 			continue
 		}
-		sec := buildTopLevel(reg, field)
+		sec := buildTopLevel(reg, field, cfg.PkgName)
 		if sec != nil {
 			sections = append(sections, sec)
 		}
@@ -684,7 +1031,50 @@ func buildDocument(reg *TypeRegistry) []*DocSection {
 		sections = append(sections, sec)
 	}
 
+	// Derivation primitives section, rendered by walking the fields of
+	// pkg/credential/primitives.Derivation (the single source of truth).
+	if sec := buildPrimitivesSection(reg); sec != nil {
+		sections = append(sections, sec)
+	}
+
 	return sections
+}
+
+// buildPrimitivesSection renders the "Derivation Primitives" catalog by
+// walking the fields of pkg/credential/primitives.Derivation as parsed into
+// the type registry. Each pointer field names a primitive (via its yaml
+// tag); the pointed-at Args struct supplies the parameter table and its
+// doc comment supplies the summary.
+func buildPrimitivesSection(reg *TypeRegistry) *DocSection {
+	d := reg.Lookup("Derivation")
+	if d == nil {
+		return nil
+	}
+	sec := &DocSection{
+		YAMLKey:     "primitives",
+		Title:       "Derivation Primitives",
+		Description: structDescription(d),
+	}
+	for _, f := range d.Fields {
+		if f.Tag.YAMLName == "" || f.Tag.YAMLName == "-" {
+			continue
+		}
+		argsName := resolveTypeName(f.TypeExpr)
+		if argsName == "" {
+			continue
+		}
+		argsDef := reg.Lookup(argsName)
+		if argsDef == nil {
+			continue
+		}
+		sub := buildStructSubSection(reg, argsDef, fmt.Sprintf("<scope>.derivations[].%s", f.Tag.YAMLName))
+		sub.Title = f.Tag.YAMLName
+		if desc := fieldDescription(f); desc != "" {
+			sub.Desc = desc
+		}
+		sec.Subs = append(sec.Subs, sub)
+	}
+	return sec
 }
 
 func buildSecretsSection(reg *TypeRegistry) *DocSection {
@@ -704,7 +1094,7 @@ func buildSecretsSection(reg *TypeRegistry) *DocSection {
 	mainSub.Title = "Secrets file structure"
 	sec.Subs = append(sec.Subs, mainSub)
 	if secrets.Name != "" {
-		documented[secrets.Name] = true
+		documented[secrets.PkgName+"."+secrets.Name] = true
 	}
 
 	// Expand all child structs
@@ -736,13 +1126,33 @@ func generateSecretsExample(reg *TypeRegistry, def *StructDef, indent int) strin
 		if childDef != nil && len(childDef.Fields) > 0 {
 			buf.WriteString(fmt.Sprintf("%s%s:\n", prefix, f.Tag.YAMLName))
 			buf.WriteString(generateSecretsExample(reg, childDef, indent+1))
-		} else if _, ok := asMapType(f.TypeExpr); ok {
+		} else if childDef != nil {
+			// A struct section with NO fields. Falling through to the
+			// scalar branch below emitted `issuer: "<value>"`, which
+			// cannot decode into a struct at all - so anyone copying
+			// the generated example got a secrets file that refuses to
+			// load and a service that will not start. Omitted entirely:
+			// an empty section carries no secret, so there is nothing
+			// to show and nothing to fill in.
+			continue
+		} else if mapType, ok := asMapType(f.TypeExpr); ok {
 			buf.WriteString(fmt.Sprintf("%s%s:\n", prefix, f.Tag.YAMLName))
-			if f.Tag.DocExample != "" {
+			keyPH := mapKeyPlaceholder(f.Tag)
+			switch {
+			case f.Tag.DocExample != "":
 				buf.WriteString(fmt.Sprintf("%s  %s\n", prefix, f.Tag.DocExample))
-			} else {
-				keyPH := mapKeyPlaceholder(f.Tag)
-				buf.WriteString(fmt.Sprintf("%s  %s: \"<value>\"\n", prefix, keyPH))
+			default:
+				// A map whose VALUE is a struct needs its fields under the
+				// key. Emitting "<key>: \"<value>\"" for it produces an
+				// example that cannot be loaded at all, so anyone copying
+				// the documented shape breaks their configuration.
+				valueDef := reg.Lookup(resolveTypeName(mapType.Value))
+				if valueDef != nil && len(valueDef.Fields) > 0 {
+					buf.WriteString(fmt.Sprintf("%s  %s:\n", prefix, keyPH))
+					buf.WriteString(generateSecretsExample(reg, valueDef, indent+2))
+				} else {
+					buf.WriteString(fmt.Sprintf("%s  %s: \"<value>\"\n", prefix, keyPH))
+				}
 			}
 		} else {
 			placeholder := secretPlaceholder(f.Tag.YAMLName)
@@ -756,7 +1166,7 @@ func secretPlaceholder(yamlName string) string {
 	// Placeholders for secrets file documentation examples.
 	// These are NOT real credentials — they are shown as fill-in templates.
 	placeholders := map[string]string{ //#nosec G101 -- documentation placeholders, not real credentials
-		"uri":                               "\"mongodb://user:password@mongo:27017/vc\"",
+		"uri":                               "\"mongodb://mongo:27017\"",
 		"client_secret":                     "\"your-oidc-client-secret\"",
 		"password":                          "\"change-me-in-production\"",
 		"session_secret":                    "\"random-32-byte-secret\"",
@@ -770,13 +1180,13 @@ func secretPlaceholder(yamlName string) string {
 	return "\"<secret-value>\""
 }
 
-func buildTopLevel(reg *TypeRegistry, field *FieldDef) *DocSection {
+func buildTopLevel(reg *TypeRegistry, field *FieldDef, pkgName string) *DocSection {
 	yamlKey := field.Tag.YAMLName
 
 	var def *StructDef
 	typeName := resolveTypeName(field.TypeExpr)
 	if typeName != "" {
-		def = reg.Lookup(typeName)
+		def = reg.LookupInPkg(typeName, pkgName)
 	}
 	if def == nil && field.InlineDef != nil {
 		def = field.InlineDef
@@ -788,7 +1198,7 @@ func buildTopLevel(reg *TypeRegistry, field *FieldDef) *DocSection {
 		isMap = true
 		valName := resolveTypeName(mt.Value)
 		if valName != "" {
-			mapValDef = reg.Lookup(valName)
+			mapValDef = reg.LookupInPkg(valName, pkgName)
 		}
 	}
 
@@ -804,7 +1214,7 @@ func buildTopLevel(reg *TypeRegistry, field *FieldDef) *DocSection {
 		sub.Title = fmt.Sprintf("`%s`", yamlKey)
 		sec.Subs = append(sec.Subs, sub)
 		if mapValDef.Name != "" {
-			documented[mapValDef.Name] = true
+			documented[mapValDef.PkgName+"."+mapValDef.Name] = true
 		}
 		expandChildren(reg, mapValDef, fmt.Sprintf(".%s.%s", yamlKey, keyPH), &sec.Subs)
 	} else if def != nil {
@@ -813,7 +1223,7 @@ func buildTopLevel(reg *TypeRegistry, field *FieldDef) *DocSection {
 		mainSub.Title = fmt.Sprintf("`%s`", yamlKey)
 		sec.Subs = append(sec.Subs, mainSub)
 		if def.Name != "" {
-			documented[def.Name] = true
+			documented[def.PkgName+"."+def.Name] = true
 		}
 		expandChildren(reg, def, "."+yamlKey, &sec.Subs)
 	} else {
@@ -834,6 +1244,16 @@ func asMapType(expr ast.Expr) (*ast.MapType, bool) {
 	}
 }
 
+// structHasField reports whether def declares a field with this yaml name.
+func structHasField(def *StructDef, yamlName string) bool {
+	for _, f := range def.Fields {
+		if f.Tag.YAMLName == yamlName {
+			return true
+		}
+	}
+	return false
+}
+
 func buildStructSubSection(reg *TypeRegistry, def *StructDef, path string) *SubSection {
 	sub := &SubSection{Path: path, TypeName: def.Name}
 
@@ -844,6 +1264,14 @@ func buildStructSubSection(reg *TypeRegistry, def *StructDef, path string) *SubS
 
 	for _, f := range def.Fields {
 		if f.Tag.YAMLName == "" || f.Tag.YAMLName == "-" {
+			continue
+		}
+		// A primitive that pairs `input` with an `output` mirroring it has
+		// the semantics covered by the description, so the row is skipped.
+		// Only then: a primitive with no input has nothing for `output` to
+		// mirror, and dropping it hides the one field a configuration
+		// cannot omit - see `random`.
+		if def.PkgName == "primitives" && f.Tag.YAMLName == "output" && structHasField(def, "input") {
 			continue
 		}
 		row := TableRow{
@@ -857,12 +1285,36 @@ func buildStructSubSection(reg *TypeRegistry, def *StructDef, path string) *SubS
 		sub.Rows = append(sub.Rows, row)
 	}
 
-	// Track this subsection by type name for merging additional paths
+	// Append inline constraint notes for this struct type (before the table)
+	if cs, ok := constraintsByType[def.Name]; ok {
+		var notes strings.Builder
+		for i, c := range cs {
+			if i > 0 {
+				notes.WriteString(">\n")
+			}
+			fields := make([]string, len(c.Applies))
+			for j, f := range c.Applies {
+				fields[j] = "`" + camelToSnake(strings.TrimSpace(f)) + "`"
+			}
+			notes.WriteString(fmt.Sprintf("> **Constraint** (%s): %s\n", strings.Join(fields, ", "), c.Description))
+		}
+		if sub.Desc != "" {
+			sub.Desc = notes.String() + "\n" + sub.Desc
+		} else {
+			sub.Desc = notes.String()
+		}
+	}
+
+	// Track this subsection by package-qualified type name for merging
+	// additional paths. Simple name alone collides between unrelated
+	// packages (e.g. pubsub.Config vs openidfederation.Config), which
+	// then merges their fields and paths into one section.
 	if def.Name != "" {
-		if existing, ok := subsByType[def.Name]; ok {
+		key := def.PkgName + "." + def.Name
+		if existing, ok := subsByType[key]; ok {
 			existing.AlsoPaths = append(existing.AlsoPaths, path)
 		} else {
-			subsByType[def.Name] = sub
+			subsByType[key] = sub
 		}
 	}
 
@@ -880,16 +1332,17 @@ func expandChildren(reg *TypeRegistry, def *StructDef, parentPath string, subs *
 		// Named struct type
 		typeName := resolveTypeName(f.TypeExpr)
 		if typeName != "" {
-			if childDef := reg.Lookup(typeName); childDef != nil {
-				if !documented[childDef.Name] {
-					documented[childDef.Name] = true
+			if childDef := reg.LookupInPkg(typeName, def.PkgName); childDef != nil {
+				qName := childDef.PkgName + "." + childDef.Name
+				if !documented[qName] {
+					documented[qName] = true
 					sub := buildStructSubSection(reg, childDef, childPath)
 					sub.Title = fmt.Sprintf("`%s`", f.Tag.YAMLName)
 					*subs = append(*subs, sub)
 					expandChildren(reg, childDef, childPath, subs)
 				} else {
 					// Type already documented; record this additional path
-					recordAdditionalPath(childDef.Name, childPath)
+					recordAdditionalPath(childDef, childPath)
 					recordChildPaths(reg, childDef, childPath)
 				}
 				expanded = true
@@ -898,16 +1351,17 @@ func expandChildren(reg *TypeRegistry, def *StructDef, parentPath string, subs *
 
 		// Named map type alias (e.g., type Clients map[string]*Client)
 		if !expanded && typeName != "" {
-			if valDef := reg.LookupMapValueType(typeName); valDef != nil {
+			if valDef := reg.LookupMapValueTypeInPkg(typeName, def.PkgName); valDef != nil {
 				keyPH := mapKeyPlaceholder(f.Tag)
-				if !documented[valDef.Name] {
-					documented[valDef.Name] = true
+				qName := valDef.PkgName + "." + valDef.Name
+				if !documented[qName] {
+					documented[qName] = true
 					sub := buildStructSubSection(reg, valDef, childPath+"."+keyPH)
 					sub.Title = fmt.Sprintf("`%s` entry", f.Tag.YAMLName)
 					*subs = append(*subs, sub)
 					expandChildren(reg, valDef, childPath+"."+keyPH, subs)
 				} else {
-					recordAdditionalPath(valDef.Name, childPath+"."+keyPH)
+					recordAdditionalPath(valDef, childPath+"."+keyPH)
 					recordChildPaths(reg, valDef, childPath+"."+keyPH)
 				}
 				expanded = true
@@ -928,11 +1382,11 @@ func expandChildren(reg *TypeRegistry, def *StructDef, parentPath string, subs *
 			if mt, ok := asMapType(f.TypeExpr); ok {
 				valName := resolveTypeName(mt.Value)
 				if valName != "" {
-					valDef := reg.Lookup(valName)
+					valDef := reg.LookupInPkg(valName, def.PkgName)
 					keyPH := mapKeyPlaceholder(f.Tag)
 					// If the map value is itself a named map alias, resolve one level deeper
 					if valDef == nil {
-						if innerDef := reg.LookupMapValueType(valName); innerDef != nil {
+						if innerDef := reg.LookupMapValueTypeInPkg(valName, def.PkgName); innerDef != nil {
 							valDef = innerDef
 							innerKey := "<key>"
 							if f.Tag.DocValueKey != "" {
@@ -942,14 +1396,15 @@ func expandChildren(reg *TypeRegistry, def *StructDef, parentPath string, subs *
 						}
 					}
 					if valDef != nil {
-						if !documented[valDef.Name] {
-							documented[valDef.Name] = true
+						qName := valDef.PkgName + "." + valDef.Name
+						if !documented[qName] {
+							documented[qName] = true
 							sub := buildStructSubSection(reg, valDef, childPath+"."+keyPH)
 							sub.Title = fmt.Sprintf("`%s` entry", f.Tag.YAMLName)
 							*subs = append(*subs, sub)
 							expandChildren(reg, valDef, childPath+"."+keyPH, subs)
 						} else {
-							recordAdditionalPath(valDef.Name, childPath+"."+keyPH)
+							recordAdditionalPath(valDef, childPath+"."+keyPH)
 							recordChildPaths(reg, valDef, childPath+"."+keyPH)
 						}
 					}
@@ -962,15 +1417,16 @@ func expandChildren(reg *TypeRegistry, def *StructDef, parentPath string, subs *
 			if at, ok := f.TypeExpr.(*ast.ArrayType); ok {
 				elemName := resolveTypeName(at.Elt)
 				if elemName != "" {
-					if elemDef := reg.Lookup(elemName); elemDef != nil {
-						if !documented[elemDef.Name] {
-							documented[elemDef.Name] = true
+					if elemDef := reg.LookupInPkg(elemName, def.PkgName); elemDef != nil {
+						qName := elemDef.PkgName + "." + elemDef.Name
+						if !documented[qName] {
+							documented[qName] = true
 							sub := buildStructSubSection(reg, elemDef, childPath+"[]")
 							sub.Title = fmt.Sprintf("`%s` entry", f.Tag.YAMLName)
 							*subs = append(*subs, sub)
 							expandChildren(reg, elemDef, childPath+"[]", subs)
 						} else {
-							recordAdditionalPath(elemDef.Name, childPath+"[]")
+							recordAdditionalPath(elemDef, childPath+"[]")
 							recordChildPaths(reg, elemDef, childPath+"[]")
 						}
 					}
@@ -980,8 +1436,11 @@ func expandChildren(reg *TypeRegistry, def *StructDef, parentPath string, subs *
 	}
 }
 
-func recordAdditionalPath(typeName, path string) {
-	if sub, ok := subsByType[typeName]; ok {
+func recordAdditionalPath(def *StructDef, path string) {
+	if def == nil {
+		return
+	}
+	if sub, ok := subsByType[def.PkgName+"."+def.Name]; ok {
 		sub.AlsoPaths = append(sub.AlsoPaths, path)
 	}
 }
@@ -990,6 +1449,11 @@ func recordAdditionalPath(typeName, path string) {
 // already-documented struct. This ensures that when the same struct type appears
 // under multiple parents (e.g., OAuthServer under both apigw and verifier),
 // child types (e.g., Client under Clients) also get their additional paths recorded.
+//
+// Named lookups use the package-aware LookupInPkg variants so that children
+// whose simple name is ambiguous (Config, Client, ...) resolve against
+// def.PkgName instead of being silently dropped by the nil-sentinel entry
+// extractStructs installs for cross-package collisions.
 func recordChildPaths(reg *TypeRegistry, def *StructDef, parentPath string) {
 	for _, f := range def.Fields {
 		if f.Tag.YAMLName == "" || f.Tag.YAMLName == "-" {
@@ -1001,8 +1465,8 @@ func recordChildPaths(reg *TypeRegistry, def *StructDef, parentPath string) {
 		// Named struct type
 		typeName := resolveTypeName(f.TypeExpr)
 		if typeName != "" {
-			if childDef := reg.Lookup(typeName); childDef != nil {
-				recordAdditionalPath(childDef.Name, childPath)
+			if childDef := reg.LookupInPkg(typeName, def.PkgName); childDef != nil {
+				recordAdditionalPath(childDef, childPath)
 				recordChildPaths(reg, childDef, childPath)
 				recorded = true
 			}
@@ -1010,9 +1474,9 @@ func recordChildPaths(reg *TypeRegistry, def *StructDef, parentPath string) {
 
 		// Named map type alias
 		if !recorded && typeName != "" {
-			if valDef := reg.LookupMapValueType(typeName); valDef != nil {
+			if valDef := reg.LookupMapValueTypeInPkg(typeName, def.PkgName); valDef != nil {
 				keyPH := mapKeyPlaceholder(f.Tag)
-				recordAdditionalPath(valDef.Name, childPath+"."+keyPH)
+				recordAdditionalPath(valDef, childPath+"."+keyPH)
 				recordChildPaths(reg, valDef, childPath+"."+keyPH)
 				recorded = true
 			}
@@ -1023,9 +1487,9 @@ func recordChildPaths(reg *TypeRegistry, def *StructDef, parentPath string) {
 			if mt, ok := asMapType(f.TypeExpr); ok {
 				valName := resolveTypeName(mt.Value)
 				if valName != "" {
-					if valDef := reg.Lookup(valName); valDef != nil {
+					if valDef := reg.LookupInPkg(valName, def.PkgName); valDef != nil {
 						keyPH := mapKeyPlaceholder(f.Tag)
-						recordAdditionalPath(valDef.Name, childPath+"."+keyPH)
+						recordAdditionalPath(valDef, childPath+"."+keyPH)
 						recordChildPaths(reg, valDef, childPath+"."+keyPH)
 					}
 				}
@@ -1037,8 +1501,8 @@ func recordChildPaths(reg *TypeRegistry, def *StructDef, parentPath string) {
 			if at, ok := f.TypeExpr.(*ast.ArrayType); ok {
 				elemName := resolveTypeName(at.Elt)
 				if elemName != "" {
-					if elemDef := reg.Lookup(elemName); elemDef != nil {
-						recordAdditionalPath(elemDef.Name, childPath+"[]")
+					if elemDef := reg.LookupInPkg(elemName, def.PkgName); elemDef != nil {
+						recordAdditionalPath(elemDef, childPath+"[]")
 						recordChildPaths(reg, elemDef, childPath+"[]")
 					}
 				}
@@ -1053,7 +1517,6 @@ func renderDocument(sections []*DocSection) string {
 	var buf strings.Builder
 
 	buf.WriteString("# Configuration Reference\n\n")
-	buf.WriteString(fmt.Sprintf("**Generated:** %s\n\n", time.Now().Format("2006-01-02")))
 	buf.WriteString("Complete reference for all configuration parameters in the VC system.\n\n")
 	buf.WriteString("<!-- Auto-generated from Go source code. DO NOT EDIT MANUALLY. -->\n")
 	buf.WriteString("<!-- Regenerate with: go run developer_tools/scripts/gen_config_docs/main.go -->\n\n")
@@ -1108,6 +1571,7 @@ func sectionLabel(yamlKey string) string {
 		"verifier":     "Verifier",
 		"registry":     "Registry",
 		"secrets_file": "Secrets File Reference",
+		"primitives":   "Derivation Primitives",
 	}
 	if l, ok := labels[yamlKey]; ok {
 		return l
@@ -1230,6 +1694,10 @@ func main() {
 		filepath.Join(root, "pkg/oauth2"),
 		filepath.Join(root, "pkg/openid4vp"),
 		filepath.Join(root, "pkg/openid4vci"),
+		filepath.Join(root, "pkg/openidfederation"),
+		filepath.Join(root, "pkg/pubsub"),
+		filepath.Join(root, "pkg/sqlstore"),
+		filepath.Join(root, "pkg/credential/primitives"),
 	}
 	for _, d := range dirs {
 		if _, err := os.Stat(d); os.IsNotExist(err) {
@@ -1238,6 +1706,16 @@ func main() {
 		if err := reg.ParseDir(d); err != nil {
 			log.Fatalf("error parsing %s: %v", d, err)
 		}
+	}
+
+	// Parse doc:constraint comments from validate.go
+	validatePath := filepath.Join(root, "pkg/helpers/validate.go")
+	if _, err := os.Stat(validatePath); err == nil {
+		parsed, err := parseDocConstraints(validatePath)
+		if err != nil {
+			log.Fatalf("parsing doc constraints: %v", err)
+		}
+		constraintsByType = buildConstraintsByType(parsed)
 	}
 
 	sections := buildDocument(reg)

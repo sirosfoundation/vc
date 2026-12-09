@@ -187,6 +187,20 @@ func TestClientRegistrationRequest_Validation(t *testing.T) {
 			wantErr: true,
 		},
 		{
+			name: "valid redirect URI with ccTLD",
+			req: ClientRegistrationRequest{
+				RedirectURIs: []string{"https://example.se/callback"},
+			},
+			wantErr: false,
+		},
+		{
+			name: "valid redirect URI with non-resolving hostname",
+			req: ClientRegistrationRequest{
+				RedirectURIs: []string{"https://nonexistent.test/callback"},
+			},
+			wantErr: false,
+		},
+		{
 			name: "valid token endpoint auth method - client_secret_basic",
 			req: ClientRegistrationRequest{
 				RedirectURIs:            []string{"https://example.com/callback"},
@@ -214,9 +228,21 @@ func TestClientRegistrationRequest_Validation(t *testing.T) {
 			name: "valid grant types",
 			req: ClientRegistrationRequest{
 				RedirectURIs: []string{"https://example.com/callback"},
-				GrantTypes:   []string{"authorization_code", "refresh_token"},
+				GrantTypes:   []string{"authorization_code"},
 			},
 			wantErr: false,
+		},
+		{
+			// The token endpoint implements no refresh_token grant and
+			// discovery does not advertise one, so registering a client for
+			// it produced a registration the OP would always refuse
+			// (SUNET/vc#756).
+			name: "refresh_token is not a grant this OP has",
+			req: ClientRegistrationRequest{
+				RedirectURIs: []string{"https://example.com/callback"},
+				GrantTypes:   []string{"authorization_code", "refresh_token"},
+			},
+			wantErr: true,
 		},
 		{
 			name: "invalid grant type",
@@ -262,7 +288,7 @@ func TestClientRegistrationRequest_Validation(t *testing.T) {
 			name: "both jwks_uri and jwks not allowed",
 			req: ClientRegistrationRequest{
 				RedirectURIs: []string{"https://example.com/callback"},
-				JWKSUri:      "https://example.com/.well-known/jwks.json",
+				JWKSURI:      "https://example.com/.well-known/jwks.json",
 				JWKS:         map[string]any{"keys": []any{}},
 			},
 			wantErr: true,
@@ -360,7 +386,7 @@ func TestClientRegistrationRequest_Defaults(t *testing.T) {
 // TestAuthenticateClient tests client authentication
 func TestAuthenticateClient(t *testing.T) {
 	ctx := t.Context()
-	client, mockDB := CreateTestClientWithMock(nil)
+	client, mockDB := CreateTestClientWithMock(t, nil)
 
 	// Create a test client with a bcrypt-hashed credential
 	// Generate test value dynamically to avoid static analysis false positives
@@ -463,7 +489,7 @@ func TestRegisterClient(t *testing.T) {
 			request: &ClientRegistrationRequest{
 				RedirectURIs:            []string{"https://example.com/callback", "https://example.com/callback2"},
 				TokenEndpointAuthMethod: "client_secret_basic",
-				GrantTypes:              []string{"authorization_code", "refresh_token"},
+				GrantTypes:              []string{"authorization_code"},
 				ResponseTypes:           []string{"code"},
 				ClientName:              "Test Application",
 				ClientURI:               "https://example.com",
@@ -528,7 +554,7 @@ func TestRegisterClient(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			client, mockDB := CreateTestClientWithMock(nil)
+			client, mockDB := CreateTestClientWithMock(t, nil)
 			client.cfg.Verifier.PublicURL = "https://verifier.example.com"
 
 			// Simulate HTTP layer: apply defaults and validate
@@ -565,10 +591,12 @@ func TestRegisterClient(t *testing.T) {
 				assert.NotEmpty(t, storedClient.ClientSecretHash)
 				assert.NotEmpty(t, storedClient.RegistrationAccessTokenHash)
 
-				// Verify PKCE flag
-				if tt.request.CodeChallengeMethod != "" {
-					assert.True(t, storedClient.RequirePKCE)
-				}
+				// Registration stores no PKCE policy of the client's
+				// choosing. The flag can only pin PKCE on; whether this
+				// client needs it comes from the OP's require_pkce, which
+				// defaults to true (SUNET/vc#757).
+				assert.False(t, storedClient.RequirePKCE,
+					"registration stored a policy the client asked for")
 			}
 		})
 	}
@@ -633,7 +661,7 @@ func TestGetClientInformation(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			client, mockDB := CreateTestClientWithMock(nil)
+			client, mockDB := CreateTestClientWithMock(t, nil)
 			client.cfg.Verifier.PublicURL = "https://verifier.example.com"
 
 			clientID, token := tt.setupMock(t, mockDB.Clients)
@@ -710,7 +738,7 @@ func TestDeleteClient(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			client, mockDB := CreateTestClientWithMock(nil)
+			client, mockDB := CreateTestClientWithMock(t, nil)
 
 			clientID, token := tt.setupMock(t, mockDB.Clients)
 
@@ -767,7 +795,7 @@ func TestUpdateClient(t *testing.T) {
 			request: &ClientRegistrationRequest{
 				RedirectURIs:            []string{"https://example.com/new-callback"},
 				TokenEndpointAuthMethod: "client_secret_post",
-				GrantTypes:              []string{"authorization_code", "refresh_token"},
+				GrantTypes:              []string{"authorization_code"},
 				ResponseTypes:           []string{"code"},
 				ClientName:              "Updated Client Name",
 			},
@@ -822,9 +850,9 @@ func TestUpdateClient(t *testing.T) {
 			},
 			request: &ClientRegistrationRequest{
 				RedirectURIs:        []string{"https://example.com/new-callback"},
-				GrantTypes:          []string{"authorization_code", "refresh_token"},
+				GrantTypes:          []string{"authorization_code"},
 				ResponseTypes:       []string{"code"},
-				JWKSUri:             "https://example.com/.well-known/jwks.json",
+				JWKSURI:             "https://example.com/.well-known/jwks.json",
 				JWKS:                nil, // Can't set both jwks_uri and jwks
 				ClientName:          "Full Update Client",
 				ClientURI:           "https://example.com",
@@ -837,7 +865,7 @@ func TestUpdateClient(t *testing.T) {
 			expectError: false,
 		},
 		{
-			name: "update with JWKS instead of JWKSUri",
+			name: "update with JWKS instead of JWKSURI",
 			setupMock: func(t *testing.T, clients *MockClientCollection) (string, string) {
 				token := "valid-token-789"
 				hash, _ := hashRegistrationAccessToken(token)
@@ -858,7 +886,7 @@ func TestUpdateClient(t *testing.T) {
 				RedirectURIs:  []string{"https://example.com/new-callback"},
 				GrantTypes:    []string{"authorization_code"},
 				ResponseTypes: []string{"code"},
-				JWKS:          map[string]any{"keys": []any{}}, // Use JWKS instead of JWKSUri
+				JWKS:          map[string]any{"keys": []any{}}, // Use JWKS instead of JWKSURI
 			},
 			expectError: false,
 		},
@@ -889,7 +917,7 @@ func TestUpdateClient(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			client, mockDB := CreateTestClientWithMock(nil)
+			client, mockDB := CreateTestClientWithMock(t, nil)
 			client.cfg.Verifier.PublicURL = "https://verifier.example.com"
 
 			clientID, token := tt.setupMock(t, mockDB.Clients)
@@ -1092,7 +1120,7 @@ func TestGetClientByID(t *testing.T) {
 		},
 	}
 
-	client, mockDB := CreateTestClientWithMock(&model.Cfg{
+	client, mockDB := CreateTestClientWithMock(t, &model.Cfg{
 		Verifier: &model.Verifier{
 			Outbound: model.VerifierOutbound{
 				OIDCProvider: &model.OIDCOP{
@@ -1214,7 +1242,7 @@ func TestAuthenticateClientWithStaticClients(t *testing.T) {
 		},
 	}
 
-	client, _ := CreateTestClientWithMock(&model.Cfg{
+	client, _ := CreateTestClientWithMock(t, &model.Cfg{
 		Verifier: &model.Verifier{
 			Outbound: model.VerifierOutbound{
 				OIDCProvider: &model.OIDCOP{
